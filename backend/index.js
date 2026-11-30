@@ -12,6 +12,7 @@ const Price = require('./models/Price');
 const User = require('./models/User');
 const Lot = require('./models/Lot');
 const Request = require('./models/Request');
+const UpgradeRequest = require('./models/UpgradeRequest');
 const { getPrivacyPolicyHtml } = require('./privacyPolicy');
 const { getDataDeletionHtml } = require('./dataDeletion');
 
@@ -111,6 +112,8 @@ async function seedDefaultData() {
 
 // --- Serverless MongoDB Connection with Caching ---
 let cachedDb = null;
+let cachedPromise = null;
+
 async function connectToDatabase() {
   if (cachedDb && mongoose.connection.readyState === 1) {
     return cachedDb;
@@ -120,19 +123,28 @@ async function connectToDatabase() {
     throw new Error('MONGODB_URI environment variable is missing.');
   }
 
-  const conn = await mongoose.connect(uri, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true,
-    serverSelectionTimeoutMS: 5000,
-    maxPoolSize: 10
-  });
-  cachedDb = conn;
-  await seedDefaultData();
-  return conn;
+  if (!cachedPromise) {
+    cachedPromise = mongoose.connect(uri, {
+      serverSelectionTimeoutMS: 8000,
+      connectTimeoutMS: 10000,
+      socketTimeoutMS: 20000,
+      maxPoolSize: 10
+    }).then(async (conn) => {
+      cachedDb = conn;
+      await seedDefaultData();
+      return conn;
+    }).catch((err) => {
+      cachedPromise = null;
+      cachedDb = null;
+      throw err;
+    });
+  }
+
+  return cachedPromise;
 }
 
-// Ensure DB connected on each request
-app.use(async (req, res, next) => {
+// Ensure DB connected on API requests
+app.use('/api', async (req, res, next) => {
   try {
     await connectToDatabase();
     next();
@@ -145,6 +157,7 @@ app.use(async (req, res, next) => {
 // --- Google Firebase Public Certificate Cache for Token Verification ---
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'warbage-c6edc';
 const WARBAGE_APP_KEY = process.env.WARBAGE_APP_KEY || 'warbage-android-v1';
+const ADMIN_API_SECRET = process.env.ADMIN_API_SECRET || 'warbage-admin-2026';
 const ALLOW_DEMO = process.env.ALLOW_DEMO_ACCOUNTS !== 'false';
 
 let publicKeysCache = null;
@@ -254,6 +267,29 @@ async function requireAuth(req, res, next) {
   }
 
   const token = authHeader.substring(7).trim();
+
+  // 0. Check Admin Token
+  if (token.startsWith('admin:')) {
+    const providedSecret = token.substring(6).trim();
+    const expectedBuf = Buffer.from(ADMIN_API_SECRET, 'utf8');
+    const providedBuf = Buffer.from(providedSecret, 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid admin credentials.' });
+    }
+    if (clientAppKey !== WARBAGE_APP_KEY) {
+      return res.status(403).json({ error: 'Forbidden: Invalid application key.' });
+    }
+    req.user = {
+      uid: 'admin_id',
+      email: 'admin@warbage.eco',
+      name: 'Administrator',
+      isAdmin: true
+    };
+    return next();
+  }
 
   // 1. Check Demo Accounts (for Play Store testing / offline test mode)
   if (token.startsWith('demo:')) {
@@ -405,10 +441,20 @@ app.get('/api/users', requireAuth, async (req, res) => {
       return res.json(recyclers);
     }
 
-    // Case 2: User querying their own profile
+    // Case 2: User querying their own profile (or admin querying a specific user/admin profile)
     if (req.query.userId) {
-      if (req.query.userId !== req.user.uid) {
+      if (req.query.userId !== req.user.uid && !req.user.isAdmin) {
         return res.status(403).json({ error: 'Forbidden: You may only access your own profile.' });
+      }
+      if (req.query.userId === 'admin_id' && req.user.isAdmin) {
+        return res.json([{
+          userId: 'admin_id',
+          name: 'Administrator',
+          email: 'admin@warbage.eco',
+          phone: '',
+          role: 'ADMIN',
+          authProvider: 'admin'
+        }]);
       }
       const user = await User.findOne({ userId: req.query.userId }).select('-__v -_id');
       return res.json(user ? [user] : []);
@@ -432,12 +478,17 @@ app.post('/api/users', requireAuth, async (req, res) => {
     }
 
     // Sanitize payload: users cannot grant themselves 'authorized' status
+    const existingUser = await User.findOne({ userId: authenticatedUid });
     const updateData = {
       ...req.body,
       userId: authenticatedUid,
       email: req.user.email || req.body.email
     };
     delete updateData.authorized; // Protected field
+    // Preserve admin-approved RECYCLER role if a stale client sends COLLECTOR
+    if (existingUser?.role === 'RECYCLER' && updateData.role === 'COLLECTOR') {
+      updateData.role = 'RECYCLER';
+    }
 
     const user = await User.findOneAndUpdate(
       { userId: authenticatedUid },
@@ -729,6 +780,110 @@ app.put('/api/transactions/:id/status', requireAuth, async (req, res) => {
   }
 });
 
+// --- Upgrade Requests API (Collector Submission + Admin Review) ---
+app.get('/api/upgrade-requests', requireAuth, async (req, res) => {
+  try {
+    const filter = req.user.isAdmin ? {} : { userId: req.user.uid };
+    const requests = await UpgradeRequest.find(filter)
+      .sort({ dateRequested: -1 })
+      .select('-__v');
+    res.json(requests);
+  } catch (error) {
+    res.status(500).json({ error: 'Unable to retrieve upgrade requests.' });
+  }
+});
+
+app.post('/api/upgrade-requests', requireAuth, async (req, res) => {
+  try {
+    const { recyclerName, location, dateRequested, requestId, userName, userEmail } = req.body;
+    if (!recyclerName || !String(recyclerName).trim() || !location || !String(location).trim()) {
+      return res.status(400).json({ error: 'recyclerName and location are required.' });
+    }
+
+    const userId = req.user.uid;
+    const requestedAt = Number(dateRequested) || Date.now();
+    const resolvedRequestId = requestId ? String(requestId).trim() : `${userId}_${requestedAt}`;
+    const userRecord = await User.findOne({ userId });
+
+    const existing = await UpgradeRequest.findOne({ requestId: resolvedRequestId });
+    if (existing) {
+      return res.status(200).json(existing);
+    }
+
+    const created = await UpgradeRequest.create({
+      requestId: resolvedRequestId,
+      userId,
+      userName: String(userName || userRecord?.name || req.user.name || '').trim(),
+      userEmail: String(userEmail || userRecord?.email || req.user.email || '').trim(),
+      recyclerName: String(recyclerName).trim(),
+      location: String(location).trim(),
+      dateRequested: requestedAt,
+      status: 'PENDING',
+      updatedAt: Date.now()
+    });
+
+    res.status(201).json(created);
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.put('/api/upgrade-requests/:id/status', requireAuth, async (req, res) => {
+  try {
+    if (!req.user.isAdmin) {
+      return res.status(403).json({ error: 'Forbidden: Admin access required.' });
+    }
+
+    const nextStatus = String(req.body.status || '').trim().toUpperCase();
+    if (!['PENDING', 'APPROVED', 'REJECTED'].includes(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid status. Must be PENDING, APPROVED, or REJECTED.' });
+    }
+
+    const existing = await UpgradeRequest.findOne({
+      $or: [
+        { requestId: req.params.id },
+        { _id: mongoose.Types.ObjectId.isValid(req.params.id) ? req.params.id : null }
+      ]
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Upgrade request not found.' });
+    }
+
+    existing.status = nextStatus;
+    existing.updatedAt = Date.now();
+    await existing.save();
+
+    if (nextStatus === 'APPROVED') {
+      await User.findOneAndUpdate(
+        { userId: existing.userId },
+        {
+          $set: {
+            role: 'RECYCLER',
+            name: existing.recyclerName,
+            location: existing.location,
+            latitude: 20.5937,
+            longitude: 78.9629,
+            materialsHandled: 'PCB, Battery, Mobile, Cables',
+            pricePerKg: 500,
+            authorized: true
+          },
+          $setOnInsert: {
+            userId: existing.userId,
+            email: existing.userEmail || '',
+            phone: ''
+          }
+        },
+        { new: true, upsert: true, runValidators: true }
+      );
+    }
+
+    res.json(existing);
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
 // Global 404 Handler for Unrecognized Endpoints
 app.use((req, res) => {
   res.status(404).json({ error: 'Endpoint not found.' });
@@ -741,8 +896,10 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-  console.log(`Secured Warbage Server running on port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Secured Warbage Server running on port ${PORT}`);
+  });
+}
 
 module.exports = app;
