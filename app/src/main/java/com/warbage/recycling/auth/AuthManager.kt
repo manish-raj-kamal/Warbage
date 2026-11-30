@@ -6,9 +6,13 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
+import com.warbage.recycling.data.dao.UpgradeRequestDao
+import com.warbage.recycling.data.entity.UpgradeRequestEntity
 import com.warbage.recycling.data.entity.UserEntity
 import com.warbage.recycling.data.repository.UserRepository
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -27,7 +31,8 @@ class EmailNotVerifiedException(
 
 class AuthManager(
     private val userRepository: UserRepository,
-    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+    private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
+    private val upgradeRequestDao: UpgradeRequestDao? = null
 ) {
     val currentDbUser: Flow<UserEntity?> = userRepository.getLastActiveUser()
 
@@ -73,20 +78,38 @@ class AuthManager(
                 )
             }
 
-            // Check if user already exists in local DB to retain role
+            // Check if user already exists locally, in MongoDB, or has an approved upgrade request
+            RetrofitClient.adminToken = null
+            RetrofitClient.demoUserId = null
             val existing = userRepository.getUserSync(firebaseUser.uid) ?: existingByEmail
-            val role = existing?.role ?: "collector"
+            var remoteUser: BackendUser? = null
+            try {
+                remoteUser = RetrofitClient.api.getUser(firebaseUser.uid).firstOrNull()
+            } catch (_: Exception) {}
+            val approvedUpgrade = resolveApprovedUpgrade(firebaseUser.uid)
+
+            val role = when {
+                approvedUpgrade != null -> "recycler"
+                remoteUser?.role?.equals("RECYCLER", ignoreCase = true) == true -> "recycler"
+                else -> existing?.role ?: "collector"
+            }
+            val resolvedDisplayName = approvedUpgrade?.recyclerName?.takeIf { it.isNotBlank() }
+                ?: remoteUser?.name?.takeIf { it.isNotBlank() && role == "recycler" }
+                ?: firebaseUser.displayName
+                ?: existing?.displayName
+                ?: email.substringBefore("@")
 
             val userEntity = UserEntity(
                 uid = firebaseUser.uid,
                 email = firebaseUser.email ?: email,
-                displayName = firebaseUser.displayName ?: existing?.displayName ?: email.substringBefore("@"),
+                displayName = resolvedDisplayName,
                 role = role,
                 phoneNumber = firebaseUser.phoneNumber ?: existing?.phoneNumber ?: "",
                 photoUrl = firebaseUser.photoUrl?.toString() ?: existing?.photoUrl ?: "",
                 authProvider = existing?.authProvider ?: "email"
             )
 
+            restoreNetworkSession(userEntity)
             userRepository.saveUser(userEntity)
             Result.success(userEntity)
         } catch (e: Exception) {
@@ -260,10 +283,27 @@ class AuthManager(
                 .addCredentialOption(googleIdOption)
                 .build()
 
-            val result = credentialManager.getCredential(
-                context = activity,
-                request = request
-            )
+            val result = try {
+                credentialManager.getCredential(
+                    context = activity,
+                    request = request
+                )
+            } catch (e: NoCredentialException) {
+                android.util.Log.w(
+                    "AuthManager",
+                    "GetGoogleIdOption returned NoCredentialException; falling back to GetSignInWithGoogleOption",
+                    e
+                )
+                val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(resolvedWebClientId)
+                    .build()
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(signInWithGoogleOption)
+                    .build()
+                credentialManager.getCredential(
+                    context = activity,
+                    request = fallbackRequest
+                )
+            }
 
             val credential = result.credential
             if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
@@ -274,19 +314,37 @@ class AuthManager(
                 val authResult = auth.signInWithCredential(firebaseCredential).await()
                 val firebaseUser = authResult.user ?: throw Exception("Google authentication failed.")
 
+                RetrofitClient.adminToken = null
+                RetrofitClient.demoUserId = null
                 val existing = userRepository.getUserSync(firebaseUser.uid)
-                val finalRole = existing?.role ?: role
+                var remoteUser: BackendUser? = null
+                try {
+                    remoteUser = RetrofitClient.api.getUser(firebaseUser.uid).firstOrNull()
+                } catch (_: Exception) {}
+                val approvedUpgrade = resolveApprovedUpgrade(firebaseUser.uid)
+
+                val finalRole = when {
+                    approvedUpgrade != null -> "recycler"
+                    remoteUser?.role?.equals("RECYCLER", ignoreCase = true) == true -> "recycler"
+                    else -> existing?.role ?: role
+                }
+                val resolvedDisplayName = approvedUpgrade?.recyclerName?.takeIf { it.isNotBlank() }
+                    ?: remoteUser?.name?.takeIf { it.isNotBlank() && finalRole == "recycler" }
+                    ?: firebaseUser.displayName
+                    ?: googleIdTokenCredential.displayName
+                    ?: "Google User"
 
                 val userEntity = UserEntity(
                     uid = firebaseUser.uid,
                     email = firebaseUser.email ?: "",
-                    displayName = firebaseUser.displayName ?: googleIdTokenCredential.displayName ?: "Google User",
+                    displayName = resolvedDisplayName,
                     role = finalRole,
                     phoneNumber = firebaseUser.phoneNumber ?: "",
                     photoUrl = firebaseUser.photoUrl?.toString() ?: googleIdTokenCredential.profilePictureUri?.toString() ?: "",
                     authProvider = "google"
                 )
 
+                restoreNetworkSession(userEntity)
                 userRepository.saveUser(userEntity)
                 
                 // Sync to MongoDB Vercel Backend
@@ -311,9 +369,97 @@ class AuthManager(
                 Result.failure(Exception("Unsupported credential type received from Google."))
             }
         } catch (e: GetCredentialCancellationException) {
+            android.util.Log.d("AuthManager", "Google Sign-In was cancelled by user", e)
             Result.failure(Exception("Google Sign-In was cancelled."))
+        } catch (e: NoCredentialException) {
+            android.util.Log.e("AuthManager", "No Google credentials available after fallback", e)
+            Result.failure(
+                Exception("No Google account credentials available. Please ensure a signed-in Google account is active on this device and try again.")
+            )
         } catch (e: GetCredentialException) {
+            android.util.Log.e("AuthManager", "Credential Manager error: ${e.type} - ${e.errorMessage}", e)
             Result.failure(e)
+        } catch (e: Exception) {
+            android.util.Log.e("AuthManager", "Google Sign-In failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Resolve an approved recycler upgrade request from Room or the remote backend.
+     */
+    private suspend fun resolveApprovedUpgrade(uid: String): UpgradeRequestEntity? {
+        val localApproved = upgradeRequestDao?.getApprovedRequestForUser(uid)
+        if (localApproved != null) return localApproved
+
+        return try {
+            val remoteApproved = RetrofitClient.api.getUpgradeRequests()
+                .firstOrNull {
+                    it.userId == uid &&
+                        it.status.equals("APPROVED", ignoreCase = true)
+                } ?: return null
+
+            val existingReq = upgradeRequestDao?.getByUserAndDate(
+                remoteApproved.userId,
+                remoteApproved.dateRequested
+            )
+            if (existingReq == null) {
+                upgradeRequestDao?.insertRequest(
+                    UpgradeRequestEntity(
+                        userId = remoteApproved.userId,
+                        recyclerName = remoteApproved.recyclerName,
+                        location = remoteApproved.location,
+                        dateRequested = remoteApproved.dateRequested,
+                        status = "approved"
+                    )
+                )
+            } else if (existingReq.status != "approved") {
+                upgradeRequestDao?.updateRequestStatus(existingReq.id, "approved")
+            }
+            upgradeRequestDao?.getApprovedRequestForUser(uid)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Restore network auth tokens (admin/demo) from a cached Room user session.
+     */
+    fun restoreNetworkSession(user: UserEntity?) {
+        when (user?.authProvider) {
+            "admin" -> {
+                RetrofitClient.demoUserId = null
+                RetrofitClient.adminToken = RetrofitClient.ADMIN_TOKEN
+            }
+            "demo" -> {
+                RetrofitClient.adminToken = null
+                RetrofitClient.demoUserId = user.uid
+            }
+            else -> {
+                RetrofitClient.adminToken = null
+                RetrofitClient.demoUserId = null
+            }
+        }
+    }
+
+    /**
+     * Sign in as local administrator to review upgrade requests.
+     */
+    suspend fun signInAsAdmin(): Result<UserEntity> {
+        return try {
+            try {
+                auth.signOut()
+            } catch (_: Exception) {}
+            val adminUser = UserEntity(
+                uid = "admin_id",
+                email = "admin@warbage.eco",
+                displayName = "Administrator",
+                role = "admin",
+                authProvider = "admin"
+            )
+            restoreNetworkSession(adminUser)
+            userRepository.saveUser(adminUser)
+            Result.success(adminUser)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -336,6 +482,7 @@ class AuthManager(
                 role = if (isRecycler) "recycler" else "collector",
                 authProvider = "demo"
             )
+            RetrofitClient.adminToken = null
             RetrofitClient.demoUserId = demoId
             userRepository.saveUser(userEntity)
             
@@ -505,6 +652,7 @@ class AuthManager(
      * Sign out user from Firebase and clear active session.
      */
     suspend fun logout() {
+        RetrofitClient.adminToken = null
         RetrofitClient.demoUserId = null
         try {
             auth.signOut()

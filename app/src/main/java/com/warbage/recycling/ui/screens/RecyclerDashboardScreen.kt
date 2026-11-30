@@ -8,13 +8,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CurrencyRupee
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Factory
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Scale
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,11 +26,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.warbage.recycling.auth.AuthManager
 import com.warbage.recycling.data.WarbageDatabase
 import com.warbage.recycling.data.entity.LotEntity
 import com.warbage.recycling.data.entity.MaterialEntity
 import com.warbage.recycling.data.entity.RequestEntity
+import com.warbage.recycling.data.repository.RequestRepository
 import com.warbage.recycling.ui.components.StatusBadge
+import com.warbage.recycling.ui.glass.GlassButton
 import com.warbage.recycling.ui.glass.GlassCard
 import com.warbage.recycling.ui.glass.GlassIconButton
 import com.warbage.recycling.ui.glass.LiquidSegmentedTabs
@@ -37,21 +42,33 @@ import com.warbage.recycling.ui.glass.liquidGlass
 import com.warbage.recycling.ui.theme.CyanBright
 import com.warbage.recycling.ui.theme.EmeraldBright
 import com.warbage.recycling.ui.theme.GoldBright
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
 @Composable
 fun RecyclerDashboardScreen(
     database: WarbageDatabase,
+    authManager: AuthManager? = null,
     onRequestClick: (requestId: Int) -> Unit,
     onProfileClick: () -> Unit = {}
 ) {
+    val scope = rememberCoroutineScope()
+    val requestRepository = remember {
+        RequestRepository(
+            requestDao = database.requestDao(),
+            lotDao = database.lotDao(),
+            recyclerDao = database.recyclerDao()
+        )
+    }
+
     val currentUser by database.userDao().getLastActiveUser().collectAsState(initial = null)
-    val recycler by database.recyclerDao().getRecyclerByName(currentUser?.displayName ?: "").collectAsState(initial = null)
+    val facilityName = currentUser?.displayName?.trim().orEmpty()
+    val recycler by database.recyclerDao().getRecyclerByName(facilityName).collectAsState(initial = null)
     val recyclerId = recycler?.id ?: -1
 
-    val requests by database.requestDao().getPendingRequestsForRecycler(recyclerId).collectAsState(initial = emptyList())
-    val allRequests by database.requestDao().getAllRequestsForRecycler(recyclerId).collectAsState(initial = emptyList())
+    val requests by database.requestDao().getPendingRequestsForFacility(recyclerId, facilityName).collectAsState(initial = emptyList())
+    val allRequests by database.requestDao().getAllRequestsForFacility(recyclerId, facilityName).collectAsState(initial = emptyList())
     val lots by database.lotDao().getAllLots().collectAsState(initial = emptyList())
     val materials by database.materialDao().getAllMaterials().collectAsState(initial = emptyList())
 
@@ -59,7 +76,28 @@ fun RecyclerDashboardScreen(
     val materialMap = remember(materials) { materials.associateBy { it.id } }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var isSyncing by remember { mutableStateOf(false) }
+    var syncError by remember { mutableStateOf<String?>(null) }
     val displayRequests = if (selectedTab == 0) requests else allRequests
+
+    val refreshQueue: () -> Unit = {
+        scope.launch {
+            isSyncing = true
+            syncError = null
+            authManager?.restoreNetworkSession(currentUser)
+            val res = requestRepository.syncWithBackend(localUser = currentUser)
+            isSyncing = false
+            res.onFailure { err ->
+                syncError = err.localizedMessage ?: "Failed to sync pickup requests from server."
+            }
+        }
+    }
+
+    LaunchedEffect(currentUser?.uid) {
+        if (currentUser != null) {
+            refreshQueue()
+        }
+    }
 
     // Calculate total pending weight & value
     val totalPendingWeight = remember(requests, lotMap) {
@@ -113,6 +151,19 @@ fun RecyclerDashboardScreen(
                 },
                 actions = {
                     GlassIconButton(
+                        onClick = { if (!isSyncing) refreshQueue() },
+                        enabled = !isSyncing,
+                        tint = CyanBright.copy(alpha = 0.16f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Refresh Requests",
+                            tint = CyanBright,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    GlassIconButton(
                         onClick = onProfileClick,
                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
                     ) {
@@ -132,6 +183,47 @@ fun RecyclerDashboardScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            if (isSyncing) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    color = CyanBright
+                )
+            }
+
+            syncError?.let { err ->
+                GlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                    borderAlpha = 0.4f,
+                    elevation = 2.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Cloud sync failed: $err",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
             // Enhanced Hero Dashboard Visual
             Box(
                 modifier = Modifier
@@ -217,7 +309,7 @@ fun RecyclerDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         // Metric 3: Total Completed
-                        val completedCount = allRequests.count { it.status == "completed" }
+                        val completedCount = allRequests.count { it.status.equals("completed", ignoreCase = true) }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -322,6 +414,27 @@ fun RecyclerDashboardScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            GlassButton(
+                                onClick = { if (!isSyncing) refreshQueue() },
+                                enabled = !isSyncing,
+                                isLoading = isSyncing,
+                                tint = CyanBright.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = CyanBright,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Refresh Requests",
+                                    fontWeight = FontWeight.Bold,
+                                    color = CyanBright
+                                )
+                            }
                         }
                     }
                 }

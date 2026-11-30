@@ -28,6 +28,7 @@ import com.warbage.recycling.ui.glass.liquidGlass
 import com.warbage.recycling.ui.theme.CyanBright
 import com.warbage.recycling.ui.theme.EmeraldBright
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 @Composable
 fun CreateRequestScreen(
@@ -45,7 +46,13 @@ fun CreateRequestScreen(
         database.materialDao().getMaterialById(matId)
     }.collectAsState(initial = null)
 
-    val requestRepository = remember { RequestRepository(database.requestDao()) }
+    val requestRepository = remember {
+        RequestRepository(
+            requestDao = database.requestDao(),
+            lotDao = database.lotDao(),
+            recyclerDao = database.recyclerDao()
+        )
+    }
     val lotRepository = remember { LotRepository(database.lotDao()) }
     val scope = rememberCoroutineScope()
     var isSubmitting by remember { mutableStateOf(false) }
@@ -160,9 +167,10 @@ fun CreateRequestScreen(
                             isSubmitting = true
                             scope.launch {
                                 val reqNum = requestRepository.getNextRequestNumber()
+                                val reqSuffix = UUID.randomUUID().toString().take(4).uppercase()
                                 val request = RequestEntity(
                                     userId = currentUser?.uid ?: "",
-                                    requestId = "REQ-${String.format("%03d", reqNum)}",
+                                    requestId = "REQ-${String.format("%03d", reqNum)}-$reqSuffix",
                                     lotId = lotId,
                                     recyclerId = recyclerId,
                                     dateCreated = System.currentTimeMillis(),

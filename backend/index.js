@@ -528,6 +528,35 @@ app.delete('/api/users/:id', requireAuth, async (req, res) => {
   }
 });
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function resolveRecyclerUser(recyclerId, recyclerName) {
+  if (recyclerId) {
+    const byId = await User.findOne({ userId: String(recyclerId), role: 'RECYCLER' });
+    if (byId) return byId;
+  }
+  const trimmedName = String(recyclerName || '').trim();
+  if (trimmedName) {
+    const byName = await User.findOne({
+      role: 'RECYCLER',
+      name: new RegExp(`^${escapeRegex(trimmedName)}$`, 'i')
+    });
+    if (byName) return byName;
+  }
+  return null;
+}
+
+function isMatchingRecyclerUser(user, doc) {
+  if (!user || user.role !== 'RECYCLER') return false;
+  if (doc.recyclerId && doc.recyclerId === user.userId) return true;
+  if (user.name && doc.recyclerName) {
+    return doc.recyclerName.trim().toLowerCase() === user.name.trim().toLowerCase();
+  }
+  return false;
+}
+
 // --- Lots API (Ownership & Role Scoped) ---
 app.get('/api/lots', requireAuth, async (req, res) => {
   try {
@@ -541,11 +570,20 @@ app.get('/api/lots', requireAuth, async (req, res) => {
       // Collectors can strictly only see their own lots
       filter.collectorId = req.user.uid;
     } else {
-      // Recyclers can view open lots or lots assigned to them
+      // Recyclers can view open lots and any lots assigned to their facility
       if (req.query.status) {
         filter.status = req.query.status.toUpperCase();
       } else {
-        filter.status = { $in: ['OPEN', 'ASSIGNED', 'SUBMITTED', 'CREATED'] };
+        const recyclerConditions = [
+          { recyclerId: req.user.uid },
+          { status: { $in: ['OPEN', 'ASSIGNED', 'SUBMITTED', 'CREATED'] } }
+        ];
+        if (user?.name && user.name.trim()) {
+          recyclerConditions.push({
+            recyclerName: new RegExp(`^${escapeRegex(user.name.trim())}$`, 'i')
+          });
+        }
+        filter.$or = recyclerConditions;
       }
     }
 
@@ -564,18 +602,30 @@ app.post('/api/lots', requireAuth, async (req, res) => {
     }
 
     const collector = await User.findOne({ userId: req.user.uid });
+    const existing = await Lot.findOne({ lotId });
+
+    // Prevent stale collector syncs from overwriting a recycler-progressed status
+    const lockedStatuses = new Set(['ACCEPTED', 'REJECTED', 'COMPLETED', 'CANCELLED']);
+    const incomingStatus = (req.body.status || 'OPEN').toUpperCase();
+    const resolvedStatus =
+      existing && lockedStatuses.has(existing.status) && !lockedStatuses.has(incomingStatus)
+        ? existing.status
+        : incomingStatus;
+
+    const matchedRecycler = await resolveRecyclerUser(req.body.recyclerId, req.body.recyclerName);
+    const resolvedRecyclerId = matchedRecycler?.userId || (req.body.recyclerId ? String(req.body.recyclerId) : '');
 
     const lotData = {
       ...req.body,
-      collectorId: req.user.uid,
+      collectorId: existing?.collectorId || req.user.uid,
       collectorName: req.body.collectorName || collector?.name || req.user.name || '',
       collectorEmail: req.body.collectorEmail || collector?.email || req.user.email || '',
       collectorPhone: req.body.collectorPhone || collector?.phone || '',
-      recyclerId: req.body.recyclerId ? String(req.body.recyclerId) : '',
-      recyclerName: req.body.recyclerName || '',
-      recyclerLocation: req.body.recyclerLocation || '',
+      recyclerId: resolvedRecyclerId,
+      recyclerName: req.body.recyclerName || matchedRecycler?.name || '',
+      recyclerLocation: req.body.recyclerLocation || matchedRecycler?.location || '',
       recyclerPricePerKg: req.body.recyclerPricePerKg != null ? Number(req.body.recyclerPricePerKg) : 0,
-      status: (req.body.status || 'OPEN').toUpperCase()
+      status: resolvedStatus
     };
     const lot = await Lot.findOneAndUpdate(
       { lotId },
@@ -615,15 +665,18 @@ app.put('/api/lots/:id/status', requireAuth, async (req, res) => {
 // --- Requests API (Authenticated & Scoped) ---
 app.get('/api/requests', requireAuth, async (req, res) => {
   try {
-    // Only return requests where the user is either the collector or the recycler
-    const filter = {
-      $or: [
-        { collectorId: req.user.uid },
-        { recyclerId: req.user.uid }
-      ]
-    };
+    const user = await User.findOne({ userId: req.user.uid });
+    const orFilters = [
+      { collectorId: req.user.uid },
+      { recyclerId: req.user.uid }
+    ];
+    if (user?.role === 'RECYCLER' && user?.name && user.name.trim()) {
+      orFilters.push({
+        recyclerName: new RegExp(`^${escapeRegex(user.name.trim())}$`, 'i')
+      });
+    }
 
-    const requests = await Request.find(filter).sort({ dateCreated: -1 }).select('-__v');
+    const requests = await Request.find({ $or: orFilters }).sort({ dateCreated: -1 }).select('-__v');
     res.json(requests);
   } catch (error) {
     res.status(500).json({ error: 'Unable to retrieve requests.' });
@@ -637,18 +690,29 @@ app.post('/api/requests', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'requestId, lotId, and recyclerId are required.' });
     }
 
+    const existing = await Request.findOne({ requestId });
+    if (existing && existing.status && existing.status !== 'PENDING') {
+      // Preserve terminal/progressed decisions made by the recycler
+      return res.status(200).json(existing);
+    }
+
     const collector = await User.findOne({ userId: req.user.uid });
+    const matchedRecycler = await resolveRecyclerUser(recyclerId, recyclerName);
+    const resolvedRecyclerId = matchedRecycler?.userId || String(recyclerId);
+    const resolvedRecyclerName = recyclerName || matchedRecycler?.name || '';
+    const resolvedRecyclerLocation = recyclerLocation || matchedRecycler?.location || '';
 
     const requestData = {
       requestId,
       lotId,
-      collectorId: req.user.uid, // Authenticated collector is the creator
+      collectorId: existing?.collectorId || req.user.uid, // Authenticated collector is the creator
       collectorName: collectorName || collector?.name || req.user.name || '',
       collectorPhone: collectorPhone || collector?.phone || '',
-      recyclerId: String(recyclerId),
-      recyclerName: recyclerName || '',
-      recyclerLocation: recyclerLocation || '',
-      status: (req.body.status || 'PENDING').toUpperCase(),
+      recyclerId: resolvedRecyclerId,
+      recyclerName: resolvedRecyclerName,
+      recyclerLocation: resolvedRecyclerLocation,
+      pricePerKg: pricePerKg != null ? Number(pricePerKg) : 0,
+      status: existing?.status || (req.body.status || 'PENDING').toUpperCase(),
       updatedAt: Date.now()
     };
 
@@ -660,11 +724,14 @@ app.post('/api/requests', requireAuth, async (req, res) => {
 
     // Also update the linked Lot so the lot itself holds both collector and recycler data!
     const lotUpdate = {
-      recyclerId: String(recyclerId),
-      status: 'SUBMITTED'
+      recyclerId: resolvedRecyclerId
     };
-    if (recyclerName) lotUpdate.recyclerName = recyclerName;
-    if (recyclerLocation) lotUpdate.recyclerLocation = recyclerLocation;
+    const existingLot = await Lot.findOne({ lotId });
+    if (!existingLot || ['OPEN', 'CREATED', 'ASSIGNED'].includes(existingLot.status)) {
+      lotUpdate.status = 'SUBMITTED';
+    }
+    if (resolvedRecyclerName) lotUpdate.recyclerName = resolvedRecyclerName;
+    if (resolvedRecyclerLocation) lotUpdate.recyclerLocation = resolvedRecyclerLocation;
     if (pricePerKg != null) lotUpdate.recyclerPricePerKg = Number(pricePerKg);
     if (collector?.name) lotUpdate.collectorName = collector.name;
     if (collector?.email) lotUpdate.collectorEmail = collector.email;
@@ -685,16 +752,35 @@ app.put('/api/requests/:id/status', requireAuth, async (req, res) => {
       return res.status(404).json({ error: 'Request not found.' });
     }
 
-    const isRecycler = existing.recyclerId === req.user.uid;
+    const user = await User.findOne({ userId: req.user.uid });
+    const isRecycler =
+      existing.recyclerId === req.user.uid || isMatchingRecyclerUser(user, existing);
     const isCollector = existing.collectorId === req.user.uid;
 
     if (!isRecycler && !isCollector) {
       return res.status(403).json({ error: 'Forbidden: You are not authorized to update this request.' });
     }
 
-    existing.status = (req.body.status || '').toUpperCase();
+    const nextStatus = (req.body.status || '').toUpperCase();
+    existing.status = nextStatus;
+    if (isRecycler && existing.recyclerId !== req.user.uid) {
+      existing.recyclerId = req.user.uid;
+    }
     existing.updatedAt = Date.now();
     await existing.save();
+
+    if (existing.lotId && ['ACCEPTED', 'REJECTED', 'COMPLETED', 'CANCELLED'].includes(nextStatus)) {
+      await Lot.findOneAndUpdate(
+        { lotId: existing.lotId },
+        {
+          $set: {
+            status: nextStatus,
+            ...(isRecycler ? { recyclerId: req.user.uid } : {})
+          }
+        }
+      );
+    }
+
     res.json(existing);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -721,9 +807,20 @@ app.get('/api/transactions', requireAuth, async (req, res) => {
 app.post('/api/transactions', requireAuth, async (req, res) => {
   try {
     const { collectorId, recyclerId, materialId, weightKg, totalPrice, lotId, requestId, status, notes } = req.body;
-    
+
+    let resolvedRecyclerId = String(recyclerId || '');
+    const callerUser = await User.findOne({ userId: req.user.uid });
+    let isAuthorizedRecycler = resolvedRecyclerId === req.user.uid;
+    if (!isAuthorizedRecycler && callerUser?.role === 'RECYCLER' && requestId) {
+      const linkedReq = await Request.findOne({ requestId: String(requestId) });
+      if (linkedReq && isMatchingRecyclerUser(callerUser, linkedReq)) {
+        isAuthorizedRecycler = true;
+        resolvedRecyclerId = req.user.uid;
+      }
+    }
+
     // Privacy and Access Control: Caller MUST be either collector or recycler
-    if (collectorId !== req.user.uid && recyclerId !== req.user.uid) {
+    if (collectorId !== req.user.uid && !isAuthorizedRecycler) {
       return res.status(403).json({ error: 'Forbidden: You cannot record transactions for other users.' });
     }
 
@@ -734,7 +831,7 @@ app.post('/api/transactions', requireAuth, async (req, res) => {
       lotId: lotId ? String(lotId) : undefined,
       requestId: requestId ? String(requestId) : undefined,
       collectorId,
-      recyclerId: String(recyclerId),
+      recyclerId: resolvedRecyclerId,
       materialId: Number(materialId),
       weightKg: Number(weightKg),
       totalPrice: Number(totalPrice),

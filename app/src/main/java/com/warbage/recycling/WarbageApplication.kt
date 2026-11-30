@@ -12,6 +12,9 @@ import com.warbage.recycling.data.WarbageDatabase
 import com.warbage.recycling.data.repository.UserRepository
 import com.warbage.recycling.util.NotificationHelper
 import com.warbage.recycling.worker.SyncWorker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 class WarbageApplication : Application() {
@@ -31,7 +34,15 @@ class WarbageApplication : Application() {
         // Initialize database (triggers prepopulation on first launch)
         database = WarbageDatabase.getDatabase(this)
         userRepository = UserRepository(database.userDao())
-        authManager = AuthManager(userRepository)
+        authManager = AuthManager(
+            userRepository = userRepository,
+            upgradeRequestDao = database.upgradeRequestDao()
+        )
+
+        // Restore network session token (admin/demo) if a session is cached
+        CoroutineScope(Dispatchers.IO).launch {
+            authManager.restoreNetworkSession(userRepository.getLastActiveUserSync())
+        }
 
         // Create notification channel
         NotificationHelper.createNotificationChannel(this)

@@ -13,16 +13,19 @@ interface RecyclerDao {
     @Query("SELECT * FROM recyclers ORDER BY id")
     fun getAllRecyclers(): Flow<List<RecyclerEntity>>
 
+    @Query("SELECT * FROM recyclers ORDER BY id")
+    suspend fun getAllRecyclersOnce(): List<RecyclerEntity>
+
     @Query("SELECT * FROM recyclers WHERE id = :id")
     fun getRecyclerById(id: Int): Flow<RecyclerEntity?>
 
-    @Query("SELECT * FROM recyclers WHERE name = :name LIMIT 1")
+    @Query("SELECT * FROM recyclers WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
     fun getRecyclerByName(name: String): Flow<RecyclerEntity?>
 
     @Query("SELECT * FROM recyclers WHERE id = :id")
     suspend fun getRecyclerByIdOnce(id: Int): RecyclerEntity?
 
-    @Query("SELECT * FROM recyclers WHERE name = :name LIMIT 1")
+    @Query("SELECT * FROM recyclers WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
     suspend fun getRecyclerByNameOnce(name: String): RecyclerEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

@@ -39,12 +39,19 @@ fun RequestDetailScreen(
     requestId: Int,
     onBack: () -> Unit
 ) {
+    val currentUser by database.userDao().getLastActiveUser().collectAsState(initial = null)
     val request by database.requestDao().getRequestById(requestId).collectAsState(initial = null)
     val lots by database.lotDao().getAllLots().collectAsState(initial = emptyList())
     val materials by database.materialDao().getAllMaterials().collectAsState(initial = emptyList())
     val recyclers by database.recyclerDao().getAllRecyclers().collectAsState(initial = emptyList())
 
-    val requestRepository = remember { RequestRepository(database.requestDao()) }
+    val requestRepository = remember {
+        RequestRepository(
+            requestDao = database.requestDao(),
+            lotDao = database.lotDao(),
+            recyclerDao = database.recyclerDao()
+        )
+    }
     val lotRepository = remember { LotRepository(database.lotDao()) }
     val scope = rememberCoroutineScope()
 
@@ -156,7 +163,7 @@ fun RequestDetailScreen(
                 Spacer(modifier = Modifier.weight(1f))
 
                 // Action buttons based on status
-                when (req.status) {
+                when (req.status.lowercase()) {
                     "pending" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -212,7 +219,7 @@ fun RequestDetailScreen(
                                             lotId = lot?.lotId,
                                             requestId = req.requestId,
                                             collectorId = req.userId.ifEmpty { lot?.userId ?: "" },
-                                            recyclerId = req.recyclerId.toString(),
+                                            recyclerId = currentUser?.uid?.takeIf { it.isNotBlank() } ?: req.recyclerId.toString(),
                                             materialId = lot?.materialId ?: 1,
                                             weightKg = weight,
                                             totalPrice = total,

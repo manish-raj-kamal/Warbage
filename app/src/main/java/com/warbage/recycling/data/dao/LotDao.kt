@@ -3,6 +3,7 @@ package com.warbage.recycling.data.dao
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.Update
 import com.warbage.recycling.data.entity.LotEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -24,8 +25,14 @@ interface LotDao {
     @Query("SELECT * FROM lots WHERE id = :id")
     suspend fun getLotByIdOnce(id: Int): LotEntity?
 
+    @Query("SELECT * FROM lots WHERE lotId = :lotId LIMIT 1")
+    suspend fun getLotByLotIdOnce(lotId: String): LotEntity?
+
     @Insert
     suspend fun insert(lot: LotEntity): Long
+
+    @Update
+    suspend fun update(lot: LotEntity)
 
     @Query("UPDATE lots SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Int, status: String)
@@ -35,4 +42,7 @@ interface LotDao {
 
     @Query("SELECT COUNT(*) FROM lots")
     suspend fun getLotCount(): Int
+
+    @Query("DELETE FROM lots WHERE id NOT IN (SELECT MIN(id) FROM lots GROUP BY lotId)")
+    suspend fun deduplicateLots()
 }

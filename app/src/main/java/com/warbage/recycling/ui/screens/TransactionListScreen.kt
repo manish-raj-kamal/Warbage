@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.warbage.recycling.data.WarbageDatabase
+import com.warbage.recycling.data.repository.RequestRepository
 import com.warbage.recycling.ui.components.TransactionCard
 import com.warbage.recycling.ui.glass.GlassCard
 import com.warbage.recycling.ui.glass.GlassIconButton
@@ -37,6 +38,19 @@ fun TransactionListScreen(
     val materialMap = remember(materials) { materials.associateBy { it.id } }
     val requestByLot = remember(requests) {
         requests.associateBy { it.lotId }
+    }
+    val requestRepository = remember {
+        RequestRepository(
+            requestDao = database.requestDao(),
+            lotDao = database.lotDao(),
+            recyclerDao = database.recyclerDao()
+        )
+    }
+
+    LaunchedEffect(currentUser?.uid) {
+        if (currentUser != null) {
+            requestRepository.syncWithBackend(localUser = currentUser)
+        }
     }
 
     Scaffold(

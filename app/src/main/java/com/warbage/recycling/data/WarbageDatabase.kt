@@ -20,6 +20,8 @@ import com.warbage.recycling.data.entity.UserEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @Database(
     entities = [
@@ -60,25 +62,34 @@ abstract class WarbageDatabase : RoomDatabase() {
                 instance
             }
         }
+        private val seedMutex = Mutex()
     }
 
     private class PrepopulateCallback : Callback() {
         override fun onCreate(db: SupportSQLiteDatabase) {
             super.onCreate(db)
-            INSTANCE?.let { database ->
-                CoroutineScope(Dispatchers.IO).launch {
-                    populateMaterials(database.materialDao())
-                    populateRecyclers(database.recyclerDao())
-                }
-            }
+            triggerSeed()
         }
 
         override fun onDestructiveMigration(db: SupportSQLiteDatabase) {
             super.onDestructiveMigration(db)
+            triggerSeed()
+        }
+
+        override fun onOpen(db: SupportSQLiteDatabase) {
+            super.onOpen(db)
+            triggerSeed()
+        }
+
+        private fun triggerSeed() {
             INSTANCE?.let { database ->
                 CoroutineScope(Dispatchers.IO).launch {
-                    populateMaterials(database.materialDao())
-                    populateRecyclers(database.recyclerDao())
+                    seedMutex.withLock {
+                        if (database.materialDao().getMaxId() == null) {
+                            populateMaterials(database.materialDao())
+                        }
+                        populateRecyclersIfMissing(database.recyclerDao())
+                    }
                 }
             }
         }
@@ -180,31 +191,107 @@ abstract class WarbageDatabase : RoomDatabase() {
             )
         }
 
-        private suspend fun populateRecyclers(dao: RecyclerDao) {
-            dao.insertAll(
-                listOf(
-                    RecyclerEntity(
-                        id = 1,
-                        name = "Demo Recycler",
-                        location = "Mumbai",
-                        latitude = 19.076,
-                        longitude = 72.877,
-                        materials = "PCB,Batteries,Cables,Mobile",
-                        pricePerKg = 550,
-                        authorized = true
-                    ),
-                    RecyclerEntity(
-                        id = 2,
-                        name = "Demo EcoTech Solutions",
-                        location = "Delhi",
-                        latitude = 28.613,
-                        longitude = 77.209,
-                        materials = "LCD/LED,Motors,CRT,Mixed Plastics",
-                        pricePerKg = 480,
-                        authorized = true
-                    )
+        private suspend fun populateRecyclersIfMissing(dao: RecyclerDao) {
+            val seedRecyclers = listOf(
+                RecyclerEntity(
+                    name = "Demo Recycler",
+                    location = "Andheri East, Mumbai, MH",
+                    latitude = 19.1136,
+                    longitude = 72.8697,
+                    materials = "PCB, Battery, Mobile, Cables",
+                    pricePerKg = 550,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "GreenCircuit Recovery Pvt. Ltd.",
+                    location = "Okhla Phase II, New Delhi, DL",
+                    latitude = 28.5355,
+                    longitude = 77.2732,
+                    materials = "PCB, Mobile, Battery, Printer",
+                    pricePerKg = 520,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "Namma E-Waste Solutions",
+                    location = "Peenya Industrial Area, Bengaluru, KA",
+                    latitude = 13.0285,
+                    longitude = 77.5197,
+                    materials = "PCB, Mobile, Keyboard, Mouse",
+                    pricePerKg = 580,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "Sahyadri Eco-Metals & IT",
+                    location = "Bhosari MIDC, Pune, MH",
+                    latitude = 18.6298,
+                    longitude = 73.8474,
+                    materials = "Battery, PCB, Television, Microwave",
+                    pricePerKg = 490,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "Deccan Urban Miners",
+                    location = "Jeedimetla IDA, Hyderabad, TS",
+                    latitude = 17.5186,
+                    longitude = 78.4488,
+                    materials = "Mobile, PCB, Battery, Player",
+                    pricePerKg = 540,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "Coromandel CleanTech Yard",
+                    location = "Ambattur Industrial Estate, Chennai, TN",
+                    latitude = 13.1143,
+                    longitude = 80.1548,
+                    materials = "Washing Machine, Microwave, Television, Printer",
+                    pricePerKg = 430,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "Sabarmati Green Scrap Co.",
+                    location = "Naroda GIDC, Ahmedabad, GJ",
+                    latitude = 23.0736,
+                    longitude = 72.6487,
+                    materials = "Battery, PCB, Television, Cables",
+                    pricePerKg = 475,
+                    authorized = true
+                ),
+                RecyclerEntity(
+                    name = "Bengal Circular E-Care",
+                    location = "Salt Lake Sector V, Kolkata, WB",
+                    latitude = 22.5726,
+                    longitude = 88.4312,
+                    materials = "Mobile, Keyboard, Mouse, Printer",
+                    pricePerKg = 460,
+                    authorized = false
+                ),
+                RecyclerEntity(
+                    name = "Pink City E-Recovery",
+                    location = "Vishwakarma Industrial Area, Jaipur, RJ",
+                    latitude = 26.9855,
+                    longitude = 75.7746,
+                    materials = "Television, Microwave, Washing Machine, Battery",
+                    pricePerKg = 410,
+                    authorized = false
+                ),
+                RecyclerEntity(
+                    name = "Kochi Backwater Recyclers",
+                    location = "Kalamassery Industrial Estate, Kochi, KL",
+                    latitude = 10.0531,
+                    longitude = 76.3528,
+                    materials = "PCB, Battery, Mobile, Player",
+                    pricePerKg = 510,
+                    authorized = true
                 )
             )
+
+            val existingNames = dao.getAllRecyclersOnce()
+                .map { it.name.trim().lowercase() }
+                .toSet()
+            val missing = seedRecyclers.filter { it.name.trim().lowercase() !in existingNames }
+            if (missing.isNotEmpty()) {
+                dao.insertAll(missing)
+            }
         }
     }
 }

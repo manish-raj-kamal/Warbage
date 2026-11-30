@@ -82,6 +82,28 @@ data class BackendTransaction(
     val transactionDate: Long? = null
 )
 
+data class BackendUpgradeRequest(
+    val requestId: String? = null,
+    val userId: String,
+    val userName: String? = null,
+    val userEmail: String? = null,
+    val recyclerName: String,
+    val location: String,
+    val dateRequested: Long,
+    val status: String = "PENDING"
+)
+
+data class BackendRecycler(
+    val userId: String? = null,
+    val name: String? = null,
+    val location: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val materialsHandled: String? = null,
+    val pricePerKg: Double? = null,
+    val authorized: Boolean? = null
+)
+
 data class StatusUpdate(
     val status: String
 )
@@ -98,6 +120,9 @@ interface WarbageApiService {
 
     @GET("/api/users")
     suspend fun getUser(@Query("userId") userId: String): List<BackendUser>
+
+    @GET("/api/users")
+    suspend fun getRecyclers(@Query("role") role: String = "RECYCLER"): List<BackendRecycler>
 
     @DELETE("/api/users/{userId}")
     suspend fun deleteUser(@Path("userId") userId: String): DeleteResponse
@@ -137,4 +162,16 @@ interface WarbageApiService {
 
     @POST("/api/transactions")
     suspend fun createTransaction(@Body transaction: BackendTransaction): BackendTransaction
+
+    @GET("/api/upgrade-requests")
+    suspend fun getUpgradeRequests(): List<BackendUpgradeRequest>
+
+    @POST("/api/upgrade-requests")
+    suspend fun createUpgradeRequest(@Body request: BackendUpgradeRequest): BackendUpgradeRequest
+
+    @PUT("/api/upgrade-requests/{id}/status")
+    suspend fun updateUpgradeRequestStatus(
+        @Path("id") requestId: String,
+        @Body status: StatusUpdate
+    ): BackendUpgradeRequest
 }

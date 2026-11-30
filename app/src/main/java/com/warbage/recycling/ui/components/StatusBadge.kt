@@ -34,6 +34,7 @@ fun StatusBadge(
     val (color, label) = when (status.lowercase()) {
         "pending" -> StatusPending to "PENDING"
         "accepted" -> StatusAccepted to "ACCEPTED"
+        "approved" -> StatusAccepted to "APPROVED"
         "completed" -> StatusCompleted to "COMPLETED"
         "rejected" -> StatusRejected to "REJECTED"
         "in_transit", "in transit" -> StatusInTransit to "IN TRANSIT"

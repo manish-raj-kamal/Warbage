@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -45,6 +46,8 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 import com.warbage.recycling.data.entity.UpgradeRequestEntity
+import com.warbage.recycling.data.repository.UpgradeRequestRepository
+import com.warbage.recycling.ui.components.StatusBadge
 
 @Composable
 fun ProfileScreen(
@@ -60,6 +63,7 @@ fun ProfileScreen(
     val user by database.userDao().getLastActiveUser().collectAsState(initial = null)
     val lots by database.lotDao().getLotsByUser(user?.uid ?: "").collectAsState(initial = emptyList())
     val requests by database.requestDao().getRequestsByUser(user?.uid ?: "").collectAsState(initial = emptyList())
+    val upgradeRequests by database.upgradeRequestDao().getRequestsByUser(user?.uid ?: "").collectAsState(initial = emptyList())
 
     var showEditDialog by remember { mutableStateOf(false) }
     var editName by remember { mutableStateOf("") }
@@ -72,13 +76,23 @@ fun ProfileScreen(
     var showUpgradeDialog by remember { mutableStateOf(false) }
     var upgradeRecyclerName by remember { mutableStateOf("") }
     var upgradeLocation by remember { mutableStateOf("") }
+    var isSubmittingUpgrade by remember { mutableStateOf(false) }
+
+    val upgradeRequestRepo = remember { UpgradeRequestRepository(database.upgradeRequestDao()) }
 
     LaunchedEffect(user?.uid) {
-        user?.uid?.let { uid ->
-            val wasDeleted = authManager.checkAndDeleteExpiredAccount(uid)
+        user?.let { currentUser ->
+            authManager.restoreNetworkSession(currentUser)
+            val wasDeleted = authManager.checkAndDeleteExpiredAccount(currentUser.uid)
             if (wasDeleted) {
                 Toast.makeText(context, "Account has been permanently deleted after 7 days.", Toast.LENGTH_LONG).show()
                 onLogout()
+            } else {
+                upgradeRequestRepo.syncWithBackend(
+                    localUser = currentUser,
+                    recyclerDao = database.recyclerDao(),
+                    userDao = database.userDao()
+                )
             }
         }
     }
@@ -238,6 +252,9 @@ fun ProfileScreen(
             }
 
             if (user?.role?.lowercase() == "collector") {
+                val latestUpgrade = upgradeRequests.firstOrNull()
+                val hasPendingUpgrade = latestUpgrade?.status?.equals("pending", ignoreCase = true) == true
+
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(24.dp),
@@ -248,21 +265,35 @@ fun ProfileScreen(
                             .fillMaxWidth()
                             .padding(18.dp)
                     ) {
-                        Text(
-                            text = "Recycler Program",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Recycler Program",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (latestUpgrade != null) {
+                                StatusBadge(status = latestUpgrade.status)
+                            }
+                        }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Apply to become a licensed recycler to receive e-waste directly from users.",
+                            text = if (latestUpgrade != null) {
+                                "Latest application: ${latestUpgrade.recyclerName} (${latestUpgrade.location})"
+                            } else {
+                                "Apply to become a licensed recycler to receive e-waste directly from users."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(14.dp))
                         GlassButton(
                             onClick = { showUpgradeDialog = true },
+                            enabled = !hasPendingUpgrade,
                             modifier = Modifier.fillMaxWidth(),
                             tint = EmeraldBright.copy(alpha = 0.2f)
                         ) {
@@ -273,7 +304,7 @@ fun ProfileScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Upgrade as Recycler",
+                                text = if (hasPendingUpgrade) "Request Pending Review" else "Upgrade as Recycler",
                                 color = EmeraldBright,
                                 fontWeight = FontWeight.Bold
                             )
@@ -474,8 +505,8 @@ fun ProfileScreen(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            // Privacy Policy Button
-            GlassButton(
+            // Privacy & Legal Card
+            GlassCard(
                 onClick = {
                     try {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://warbage.vercel.app/privacy"))
@@ -484,76 +515,152 @@ fun ProfileScreen(
                         Toast.makeText(context, "Unable to open browser: ${e.message}", Toast.LENGTH_SHORT).show()
                     }
                 },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                shape = RoundedCornerShape(18.dp)
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                elevation = 3.dp
             ) {
-                Icon(
-                    Icons.Default.Security,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Privacy Policy",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .liquidGlass(
+                                    shape = CircleShape,
+                                    blurRadius = 10.dp,
+                                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                    borderAlpha = 0.35f,
+                                    elevation = 0.dp
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Privacy Policy",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Data usage & safety terms",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
-            // Logout Button
+            // Neutral Sign Out Button (distinct from destructive Danger Zone)
             GlassButton(
                 onClick = { showLogoutConfirm = true },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp),
-                tint = MaterialTheme.colorScheme.error.copy(alpha = 0.25f),
+                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
                 shape = RoundedCornerShape(18.dp)
             ) {
                 Icon(
                     Icons.AutoMirrored.Filled.Logout,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
+                    tint = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Sign Out from Warbage",
+                    text = "Sign Out",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.error
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
 
-            // Account Deletion Request Button
+            // Separated Danger Zone for Account Deletion
             if (user?.isPendingDeletion != true) {
-                GlassButton(
-                    onClick = { showDeleteAccountConfirm = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
-                    shape = RoundedCornerShape(18.dp)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(24.dp),
+                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.07f),
+                    borderAlpha = 0.28f,
+                    elevation = 2.dp
                 ) {
-                    Icon(
-                        Icons.Default.DeleteForever,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Request Account Deletion (7-Day Period)",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "DANGER ZONE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        Text(
+                            text = "Permanently remove your Warbage account and data after a 7-day grace period.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        GlassButton(
+                            onClick = { showDeleteAccountConfirm = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(14.dp),
+                            elevation = 1.dp
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteForever,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Request Account Deletion",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
                 }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 
@@ -629,7 +736,7 @@ fun ProfileScreen(
                         }
                     }
                 ) {
-                    Text("Sign Out", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                    Text("Sign Out", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                 }
             },
             dismissButton = {
@@ -730,27 +837,40 @@ fun ProfileScreen(
                 TextButton(
                     onClick = {
                         user?.let { u ->
+                            isSubmittingUpgrade = true
                             scope.launch {
-                                database.upgradeRequestDao().insertRequest(
-                                    UpgradeRequestEntity(
-                                        userId = u.uid,
-                                        recyclerName = upgradeRecyclerName,
-                                        location = upgradeLocation,
-                                        dateRequested = System.currentTimeMillis()
-                                    )
+                                val res = upgradeRequestRepo.submitRequest(
+                                    user = u,
+                                    recyclerName = upgradeRecyclerName,
+                                    location = upgradeLocation
                                 )
+                                isSubmittingUpgrade = false
+                                upgradeRecyclerName = ""
+                                upgradeLocation = ""
                                 showUpgradeDialog = false
-                                Toast.makeText(
-                                    context,
-                                    "Request submitted successfully",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                res.onSuccess {
+                                    Toast.makeText(
+                                        context,
+                                        "Upgrade request submitted & synced!",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        "Saved locally; cloud sync failed: ${err.localizedMessage ?: "check network/backend"}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
                             }
                         }
                     },
-                    enabled = upgradeRecyclerName.isNotBlank() && upgradeLocation.isNotBlank()
+                    enabled = !isSubmittingUpgrade && upgradeRecyclerName.isNotBlank() && upgradeLocation.isNotBlank()
                 ) {
-                    Text("Submit Request", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        if (isSubmittingUpgrade) "Submitting..." else "Submit Request",
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             },
             dismissButton = {

@@ -34,6 +34,7 @@ sealed class Screen(val route: String) {
     data object TransactionList : Screen("transactions")
     data object AiScanner : Screen("ai_scanner")
     data object RecyclerDashboard : Screen("recycler_dashboard")
+    data object AdminPanel : Screen("admin_panel")
     data object RequestDetail : Screen("request_detail/{requestId}") {
         fun createRoute(requestId: Int) = "request_detail/$requestId"
     }
@@ -55,10 +56,10 @@ fun WarbageNavGraph(
                 database = database,
                 authManager = authManager,
                 onLoginSuccess = { user ->
-                    val destination = if (user.role.lowercase() == "recycler") {
-                        Screen.RecyclerDashboard.route
-                    } else {
-                        Screen.Home.route
+                    val destination = when (user.role.lowercase()) {
+                        "admin" -> Screen.AdminPanel.route
+                        "recycler" -> Screen.RecyclerDashboard.route
+                        else -> Screen.Home.route
                     }
                     navController.navigate(destination) {
                         popUpTo(Screen.Login.route) { inclusive = true }
@@ -76,10 +77,10 @@ fun WarbageNavGraph(
                 database = database,
                 authManager = authManager,
                 onSignupSuccess = { user ->
-                    val destination = if (user.role.lowercase() == "recycler") {
-                        Screen.RecyclerDashboard.route
-                    } else {
-                        Screen.Home.route
+                    val destination = when (user.role.lowercase()) {
+                        "admin" -> Screen.AdminPanel.route
+                        "recycler" -> Screen.RecyclerDashboard.route
+                        else -> Screen.Home.route
                     }
                     navController.navigate(destination) {
                         popUpTo(Screen.Login.route) { inclusive = true }
@@ -243,11 +244,24 @@ fun WarbageNavGraph(
         composable(Screen.RecyclerDashboard.route) {
             RecyclerDashboardScreen(
                 database = database,
+                authManager = authManager,
                 onRequestClick = { requestId ->
                     navController.navigate(Screen.RequestDetail.createRoute(requestId))
                 },
                 onProfileClick = {
                     navController.navigate(Screen.Profile.route)
+                }
+            )
+        }
+
+        composable(Screen.AdminPanel.route) {
+            AdminPanelScreen(
+                database = database,
+                authManager = authManager,
+                onLogout = {
+                    navController.navigate(Screen.Login.route) {
+                        popUpTo(0) { inclusive = true }
+                    }
                 }
             )
         }

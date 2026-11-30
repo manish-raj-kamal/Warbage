@@ -9,8 +9,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -18,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.warbage.recycling.data.WarbageDatabase
+import com.warbage.recycling.data.repository.RecyclerRepository
 import com.warbage.recycling.ui.components.RecyclerCard
 import com.warbage.recycling.ui.glass.GlassCard
 import com.warbage.recycling.ui.glass.GlassIconButton
@@ -32,6 +35,11 @@ fun RecyclerListScreen(
     onBack: () -> Unit
 ) {
     val recyclers by database.recyclerDao().getAllRecyclers().collectAsState(initial = emptyList())
+    val recyclerRepo = remember { RecyclerRepository(database.recyclerDao()) }
+
+    LaunchedEffect(Unit) {
+        recyclerRepo.syncWithBackend()
+    }
 
     Scaffold(
         containerColor = Color.Transparent,

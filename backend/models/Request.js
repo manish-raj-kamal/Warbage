@@ -13,6 +13,7 @@ const requestSchema = new mongoose.Schema({
   recyclerId: { type: String, required: true, index: true },
   recyclerName: { type: String, trim: true, default: '' },
   recyclerLocation: { type: String, trim: true, default: '' },
+  pricePerKg: { type: Number, min: 0, default: 0 },
   
   status: {
     type: String,

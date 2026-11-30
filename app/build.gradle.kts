@@ -69,6 +69,12 @@ android {
             isMinifyEnabled = false
         }
     }
+
+    androidComponents {
+        onVariants(selector().withBuildType("debug")) { variant ->
+            variant.applicationId.set("com.example.warbage")
+        }
+    }
     
     androidResources {
         noCompress += "tflite"

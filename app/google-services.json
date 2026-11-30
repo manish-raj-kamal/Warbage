@@ -14,6 +14,22 @@
       },
       "oauth_client": [
         {
+          "client_id": "28003673307-1i5ttoj5pvbffaq65jblvd5g0cbkhkpg.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.warbage",
+            "certificate_hash": "31fde44925ec0dffd397beedbceaa196b73f6a53"
+          }
+        },
+        {
+          "client_id": "28003673307-6h172qh19ss9afb784g3a61p6qe5efn9.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.warbage",
+            "certificate_hash": "b15c469c9a62534201a4e50037d7155782f46aeb"
+          }
+        },
+        {
           "client_id": "28003673307-njda16q87gtv33q1s0mdbp2coivvi6vr.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
@@ -59,11 +75,27 @@
           }
         },
         {
+          "client_id": "28003673307-3id1kttie83br296me31pc819l035e2s.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.warbage.recycling",
+            "certificate_hash": "b15c469c9a62534201a4e50037d7155782f46aeb"
+          }
+        },
+        {
           "client_id": "28003673307-m2rumigbqb87o5p1d5uhd27a498662pg.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
             "package_name": "com.warbage.recycling",
             "certificate_hash": "31fde44925ec0dffd397beedbceaa196b73f6a53"
+          }
+        },
+        {
+          "client_id": "28003673307-si48987ic209ojklp0sdctsk91u9uubs.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.warbage.recycling",
+            "certificate_hash": "d08341b43c9a783de2f5bec2e116408c97543b78"
           }
         },
         {

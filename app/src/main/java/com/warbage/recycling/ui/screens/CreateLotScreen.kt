@@ -35,6 +35,7 @@ import com.warbage.recycling.ui.glass.liquidGlass
 import com.warbage.recycling.ui.theme.CyanBright
 import com.warbage.recycling.ui.theme.EmeraldBright
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 @Composable
 fun CreateLotScreen(
@@ -87,7 +88,8 @@ fun CreateLotScreen(
         material?.let { mat ->
             val minValue = weight * mat.minPrice
             val maxValue = weight * mat.maxPrice
-            val lotIdStr = lotNumber?.let { "LOT-${String.format("%04d", it)}" } ?: "..."
+            val lotSuffix = remember(lotNumber) { UUID.randomUUID().toString().take(4).uppercase() }
+            val lotIdStr = lotNumber?.let { "LOT-${String.format("%04d", it)}-$lotSuffix" } ?: "..."
             val collectorDisplayName = currentUser?.displayName?.ifEmpty { "Eco Collector" } ?: "Eco Collector"
 
             Column(

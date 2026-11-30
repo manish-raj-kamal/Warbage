@@ -4,12 +4,14 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.google.firebase.auth.FirebaseAuth
 import com.warbage.recycling.data.WarbageDatabase
 import com.warbage.recycling.data.repository.MaterialRepository
-import com.warbage.recycling.network.BackendLot
-import com.warbage.recycling.network.BackendRequest
+import com.warbage.recycling.data.repository.RecyclerRepository
+import com.warbage.recycling.data.repository.RequestRepository
+import com.warbage.recycling.data.repository.UpgradeRequestRepository
+import com.warbage.recycling.data.repository.UserRepository
 import com.warbage.recycling.network.RetrofitClient
-import kotlinx.coroutines.flow.first
 
 /**
  * SyncWorker — Background sync using WorkManager.
@@ -33,7 +35,31 @@ class SyncWorker(
         return try {
             val database = WarbageDatabase.getDatabase(applicationContext)
 
-            // 1. Sync Materials & Prices with Backend
+            val activeUser = UserRepository(database.userDao()).getLastActiveUserSync()
+            when (activeUser?.authProvider) {
+                "admin" -> {
+                    RetrofitClient.demoUserId = null
+                    RetrofitClient.adminToken = RetrofitClient.ADMIN_TOKEN
+                }
+                "demo" -> {
+                    RetrofitClient.adminToken = null
+                    RetrofitClient.demoUserId = activeUser.uid
+                }
+                else -> {
+                    RetrofitClient.adminToken = null
+                    RetrofitClient.demoUserId = null
+                }
+            }
+
+            val isAuthenticated = activeUser != null || try {
+                FirebaseAuth.getInstance().currentUser != null
+            } catch (_: Exception) {
+                false
+            }
+            val isAdmin = activeUser?.role.equals("admin", ignoreCase = true) ||
+                activeUser?.authProvider == "admin"
+
+            // 1. Sync Public Catalog & Prices with Backend
             val materialRepo = MaterialRepository(database.materialDao())
             materialRepo.syncWithBackend()
 
@@ -44,62 +70,42 @@ class SyncWorker(
                 Log.w(TAG, "Price board sync notice: ${e.message}")
             }
 
-            // 2. Sync Local Lots to Backend
-            val lots = database.lotDao().getAllLots().first()
-            var lotsSynced = 0
-            for (lot in lots) {
-                try {
-                    val backendLot = BackendLot(
-                        lotId = lot.lotId,
-                        collectorId = lot.userId,
-                        collectorName = lot.collectorName,
-                        collectorEmail = lot.collectorEmail,
-                        collectorPhone = lot.collectorPhone,
-                        recyclerId = lot.recyclerId,
-                        recyclerName = lot.recyclerName,
-                        recyclerLocation = lot.recyclerLocation,
-                        recyclerPricePerKg = lot.recyclerPricePerKg,
-                        materialId = lot.materialId,
-                        weight = lot.weight,
-                        estimatedMinValue = lot.estimatedMinValue,
-                        estimatedMaxValue = lot.estimatedMaxValue,
-                        description = lot.description,
-                        status = lot.status.uppercase()
-                    )
-                    RetrofitClient.api.createLot(backendLot)
-                    lotsSynced++
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to sync lot ${lot.lotId}: ${e.message}")
-                }
+            if (!isAuthenticated) {
+                Log.d(TAG, "SyncWorker completed public sync (no active user session)")
+                return Result.success()
             }
-            Log.d(TAG, "Synced $lotsSynced / ${lots.size} lots to backend")
 
-            // 3. Sync Local Requests to Backend
-            val requests = database.requestDao().getAllRequests().first()
-            var requestsSynced = 0
-            for (req in requests) {
-                try {
-                    val backendReq = BackendRequest(
-                        requestId = req.requestId,
-                        lotId = req.lotId.toString(),
-                        collectorId = req.userId,
-                        collectorName = req.collectorName,
-                        collectorPhone = req.collectorPhone,
-                        recyclerId = req.recyclerId.toString(),
-                        recyclerName = req.recyclerName,
-                        recyclerLocation = req.recyclerLocation,
-                        pricePerKg = req.pricePerKg,
-                        status = req.status.uppercase()
-                    )
-                    RetrofitClient.api.createRequest(backendReq)
-                    requestsSynced++
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to sync request ${req.requestId}: ${e.message}")
-                }
+            val recyclerRepo = RecyclerRepository(database.recyclerDao())
+            recyclerRepo.syncWithBackend()
+
+            val upgradeRepo = UpgradeRequestRepository(database.upgradeRequestDao())
+            upgradeRepo.syncWithBackend(
+                localUser = activeUser,
+                recyclerDao = database.recyclerDao(),
+                userDao = database.userDao()
+            )
+
+            // Admin accounts only manage upgrade requests and directory data;
+            // skip uploading collector lots/requests or querying personal transactions as admin_id.
+            if (isAdmin) {
+                Log.d(TAG, "SyncWorker completed admin sync successfully")
+                return Result.success()
             }
-            Log.d(TAG, "Synced $requestsSynced / ${requests.size} requests to backend")
 
-            // 4. Fetch User's Transactions from Backend
+            // 2. Sync Lots & Requests bidirectionally for active collector/recycler
+            val requestRepo = RequestRepository(
+                requestDao = database.requestDao(),
+                lotDao = database.lotDao(),
+                recyclerDao = database.recyclerDao()
+            )
+            val syncResult = requestRepo.syncWithBackend(localUser = activeUser)
+            syncResult.onSuccess { count ->
+                Log.d(TAG, "Synchronized $count pickup requests and lots with backend")
+            }.onFailure { err ->
+                Log.w(TAG, "Request/lot sync notice: ${err.message}")
+            }
+
+            // 3. Fetch User's Transactions from Backend
             try {
                 val transactions = RetrofitClient.api.getTransactions()
                 Log.d(TAG, "Fetched ${transactions.size} transactions from backend")
