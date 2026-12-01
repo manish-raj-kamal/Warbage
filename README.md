@@ -171,6 +171,5 @@ app/src/main/java/com/example/warbage/
 
 ## 👨‍💻 Maintainer & Contact
 
-- **Author**: Manish Raj Kamal
-- **Email**: [manish.12324128@lpu.in](mailto:manish.12324128@lpu.in)
+- **Author**: Manish Raj Kamal, Abhinandan Choudhary
 - **Repository**: [https://github.com/manish-raj-kamal/Warbage](https://github.com/manish-raj-kamal/Warbage)
