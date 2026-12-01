@@ -154,11 +154,85 @@ app.use('/api', async (req, res, next) => {
   }
 });
 
-// --- Google Firebase Public Certificate Cache for Token Verification ---
+// --- Google Firebase Public Certificate Cache & Admin Session Security ---
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'warbage-c6edc';
 const WARBAGE_APP_KEY = process.env.WARBAGE_APP_KEY || 'warbage-android-v1';
-const ADMIN_API_SECRET = process.env.ADMIN_API_SECRET || 'warbage-admin-2026';
+// Configure ADMIN_USERNAME, ADMIN_PASSWORD, and ADMIN_SESSION_SECRET in Vercel environment variables for production.
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 const ALLOW_DEMO = process.env.ALLOW_DEMO_ACCOUNTS !== 'false';
+const ALLOWED_DEMO_UIDS = new Set(['demo_collector_id', 'demo_recycler_id']);
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+const adminLoginAttempts = new Map();
+
+function getAdminSigningKey() {
+  if (process.env.ADMIN_SESSION_SECRET) {
+    return process.env.ADMIN_SESSION_SECRET;
+  }
+  // Derive deterministic serverless secret from deployment DB secret (never present in APK)
+  const seed = process.env.MONGODB_URI || process.env.ADMIN_API_SECRET || 'warbage-local-dev-secret';
+  return crypto.createHash('sha256').update(`${seed}:warbage-admin-session-v2`).digest('hex');
+}
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signAdminToken(ttlMs = ADMIN_SESSION_TTL_MS) {
+  const payload = {
+    sub: 'admin_id',
+    role: 'ADMIN',
+    isAdmin: true,
+    iat: Date.now(),
+    exp: Date.now() + ttlMs
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getAdminSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  return {
+    token: `admin_sess.${payloadB64}.${sig}`,
+    expiresAt: payload.exp
+  };
+}
+
+function verifyAdminSessionToken(token) {
+  if (!token || !token.startsWith('admin_sess.')) {
+    return null;
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, providedSig] = parts;
+  if (!payloadB64 || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getAdminSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  if (!timingSafeEqualStr(expectedSig, providedSig)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (
+      payload.sub !== 'admin_id' ||
+      payload.isAdmin !== true ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return payload;
+  } catch (_) {
+    return null;
+  }
+}
 
 let publicKeysCache = null;
 let publicKeysExpiresAt = 0;
@@ -256,7 +330,7 @@ async function verifyFirebaseToken(token) {
 
 /**
  * Authentication Middleware:
- * Validates Firebase Token, Demo Token, or Client Secret.
+ * Validates signed Admin Session Token, whitelisted Demo Token, or Firebase Token.
  */
 async function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -268,19 +342,14 @@ async function requireAuth(req, res, next) {
 
   const token = authHeader.substring(7).trim();
 
-  // 0. Check Admin Token
-  if (token.startsWith('admin:')) {
-    const providedSecret = token.substring(6).trim();
-    const expectedBuf = Buffer.from(ADMIN_API_SECRET, 'utf8');
-    const providedBuf = Buffer.from(providedSecret, 'utf8');
-    if (
-      expectedBuf.length !== providedBuf.length ||
-      !crypto.timingSafeEqual(expectedBuf, providedBuf)
-    ) {
-      return res.status(401).json({ error: 'Unauthorized: Invalid admin credentials.' });
-    }
+  // 0. Check server-issued Admin Session Token (never accept static client secrets)
+  if (token.startsWith('admin_sess.') || token.startsWith('admin:')) {
     if (clientAppKey !== WARBAGE_APP_KEY) {
       return res.status(403).json({ error: 'Forbidden: Invalid application key.' });
+    }
+    const adminPayload = verifyAdminSessionToken(token);
+    if (!adminPayload) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired admin session. Please sign in again.' });
     }
     req.user = {
       uid: 'admin_id',
@@ -291,35 +360,64 @@ async function requireAuth(req, res, next) {
     return next();
   }
 
-  // 1. Check Demo Accounts (for Play Store testing / offline test mode)
+  // 1. Check whitelisted Demo Accounts (prevent arbitrary UID spoofing via demo:<uid>)
   if (token.startsWith('demo:')) {
     if (!ALLOW_DEMO) {
       return res.status(403).json({ error: 'Demo accounts are disabled in this environment.' });
     }
     const demoUid = token.substring(5).trim();
-    if (!demoUid) {
-      return res.status(401).json({ error: 'Invalid demo user id.' });
+    if (!ALLOWED_DEMO_UIDS.has(demoUid)) {
+      return res.status(403).json({ error: 'Forbidden: Invalid demo account identifier.' });
+    }
+    const demoUser = await User.findOne({ userId: demoUid }).select('status role name');
+    if (demoUser?.status === 'SUSPENDED') {
+      return res.status(403).json({
+        error: 'Forbidden: Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED'
+      });
     }
     req.user = {
       uid: demoUid,
       email: `${demoUid}@warbage.eco`,
-      isDemo: true
+      isDemo: true,
+      isAdmin: false
     };
+    req.dbUser = demoUser;
     return next();
   }
 
   // 2. Check Firebase ID Token
   try {
     const decoded = await verifyFirebaseToken(token);
-    req.user = decoded;
+    // Reserve admin identity strictly for verified admin session tokens
+    if (decoded.uid === 'admin_id' || (decoded.email && decoded.email.toLowerCase() === 'admin@warbage.eco')) {
+      return res.status(403).json({ error: 'Forbidden: Reserved administrator identity.' });
+    }
+    const dbUser = await User.findOne({ userId: decoded.uid }).select('status role name');
+    if (dbUser?.status === 'SUSPENDED') {
+      return res.status(403).json({
+        error: 'Forbidden: Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED'
+      });
+    }
+    req.user = { ...decoded, isAdmin: false };
+    req.dbUser = dbUser;
     return next();
   } catch (err) {
-    // Fallback: If token couldn't be validated against Google certs due to network, check client key
+    // Fallback: If token couldn't be validated against Google certs due to network in non-prod
     if (clientAppKey === WARBAGE_APP_KEY && process.env.NODE_ENV !== 'production') {
       try {
         const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString('utf8'));
-        if (payload.sub) {
-          req.user = { uid: payload.sub, email: payload.email || '', isDevFallback: true };
+        if (payload.sub && payload.sub !== 'admin_id') {
+          const dbUser = await User.findOne({ userId: payload.sub }).select('status role name');
+          if (dbUser?.status === 'SUSPENDED') {
+            return res.status(403).json({
+              error: 'Forbidden: Your account has been suspended by an administrator.',
+              code: 'ACCOUNT_SUSPENDED'
+            });
+          }
+          req.user = { uid: payload.sub, email: payload.email || '', isDevFallback: true, isAdmin: false };
+          req.dbUser = dbUser;
           return next();
         }
       } catch (_) {}
@@ -329,6 +427,57 @@ async function requireAuth(req, res, next) {
     return res.status(401).json({ error: `Unauthorized: Authentication failed (${err.message}).` });
   }
 }
+
+function requireAdmin(req, res, next) {
+  if (!req.user || req.user.isAdmin !== true || req.user.uid !== 'admin_id') {
+    return res.status(403).json({ error: 'Forbidden: Administrator access required.' });
+  }
+  return next();
+}
+
+// Admin Login Endpoint (server-verified credentials + HMAC session token + brute-force rate limit)
+app.post('/api/admin/login', (req, res) => {
+  const clientAppKey = req.headers['x-app-key'];
+  if (clientAppKey !== WARBAGE_APP_KEY) {
+    return res.status(403).json({ error: 'Forbidden: Invalid application key.' });
+  }
+
+  const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const recent = (adminLoginAttempts.get(clientIp) || []).filter(ts => now - ts < windowMs);
+  if (recent.length >= 8) {
+    return res.status(429).json({ error: 'Too many failed admin login attempts. Please try again later.' });
+  }
+
+  const identifier = String(req.body?.identifier || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+
+  const validIdentifier = identifier === ADMIN_USERNAME || identifier === 'admin@warbage.eco';
+  const validPassword = timingSafeEqualStr(password, ADMIN_PASSWORD);
+
+  if (!validIdentifier || !validPassword) {
+    recent.push(now);
+    adminLoginAttempts.set(clientIp, recent);
+    return res.status(401).json({ error: 'Invalid administrator credentials.' });
+  }
+
+  adminLoginAttempts.delete(clientIp);
+  const { token, expiresAt } = signAdminToken();
+  return res.json({
+    token,
+    expiresAt,
+    user: {
+      userId: 'admin_id',
+      name: 'Administrator',
+      email: 'admin@warbage.eco',
+      phone: '',
+      role: 'ADMIN',
+      authProvider: 'admin',
+      status: 'ACTIVE'
+    }
+  });
+});
 
 // Privacy Policy Web Endpoints (Compliant with Google Play & GDPR)
 const privacyHtml = getPrivacyPolicyHtml();
@@ -430,13 +579,26 @@ app.post('/api/prices', requireAuth, async (req, res) => {
   }
 });
 
+async function deleteUserCascade(targetId) {
+  await User.findOneAndDelete({ userId: targetId });
+  await Lot.deleteMany({ collectorId: targetId, status: 'OPEN' });
+  await Request.updateMany(
+    { collectorId: targetId, status: 'PENDING' },
+    { status: 'REJECTED', updatedAt: Date.now() }
+  );
+  await UpgradeRequest.updateMany(
+    { userId: targetId, status: 'PENDING' },
+    { status: 'REJECTED', updatedAt: Date.now() }
+  );
+}
+
 // --- Users API (Strict Data Isolation & Privacy) ---
 app.get('/api/users', requireAuth, async (req, res) => {
   try {
-    // Case 1: Directory lookup for recyclers (public map / recycler list)
+    // Case 1: Directory lookup for active recyclers (public map / recycler list)
     if (req.query.role === 'RECYCLER') {
-      // ONLY return public fields needed for discovery; NEVER return emails or phone numbers
-      const recyclers = await User.find({ role: 'RECYCLER' })
+      // ONLY return public fields needed for discovery; exclude suspended accounts
+      const recyclers = await User.find({ role: 'RECYCLER', status: { $ne: 'SUSPENDED' } })
         .select('userId name location latitude longitude materialsHandled pricePerKg authorized -_id');
       return res.json(recyclers);
     }
@@ -453,6 +615,7 @@ app.get('/api/users', requireAuth, async (req, res) => {
           email: 'admin@warbage.eco',
           phone: '',
           role: 'ADMIN',
+          status: 'ACTIVE',
           authProvider: 'admin'
         }]);
       }
@@ -460,7 +623,7 @@ app.get('/api/users', requireAuth, async (req, res) => {
       return res.json(user ? [user] : []);
     }
 
-    // Prohibit dumping all users
+    // Prohibit dumping all users via non-admin user route
     return res.status(403).json({ error: 'Forbidden: Unauthorized user directory query.' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve user data.' });
@@ -469,6 +632,10 @@ app.get('/api/users', requireAuth, async (req, res) => {
 
 app.post('/api/users', requireAuth, async (req, res) => {
   try {
+    if (req.user.isAdmin) {
+      return res.status(403).json({ error: 'Forbidden: Use /api/admin/users to manage user accounts.' });
+    }
+
     const authenticatedUid = req.user.uid;
     const bodyUserId = req.body.userId;
 
@@ -477,17 +644,43 @@ app.post('/api/users', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'Forbidden: Cannot create or modify profile for another user ID.' });
     }
 
-    // Sanitize payload: users cannot grant themselves 'authorized' status
+    const requestedRole = String(req.body.role || '').trim().toUpperCase();
+    if (requestedRole === 'ADMIN') {
+      return res.status(403).json({ error: 'Forbidden: Administrator role cannot be self-assigned.' });
+    }
+
     const existingUser = await User.findOne({ userId: authenticatedUid });
+    if (existingUser?.status === 'SUSPENDED') {
+      return res.status(403).json({
+        error: 'Forbidden: Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED'
+      });
+    }
+
+    // Whitelist self-editable fields only; never spread req.body directly
     const updateData = {
-      ...req.body,
       userId: authenticatedUid,
-      email: req.user.email || req.body.email
+      email: req.user.email || (req.body.email ? String(req.body.email).trim().toLowerCase() : existingUser?.email || ''),
+      name: req.body.name != null ? String(req.body.name).trim() : (existingUser?.name || req.user.name || 'Eco User'),
+      phone: req.body.phone != null ? String(req.body.phone).trim() : (existingUser?.phone || ''),
+      authProvider: req.body.authProvider ? String(req.body.authProvider).trim() : (existingUser?.authProvider || 'email')
     };
-    delete updateData.authorized; // Protected field
-    // Preserve admin-approved RECYCLER role if a stale client sends COLLECTOR
-    if (existingUser?.role === 'RECYCLER' && updateData.role === 'COLLECTOR') {
-      updateData.role = 'RECYCLER';
+
+    if (req.body.location != null) updateData.location = String(req.body.location).trim();
+    if (req.body.latitude != null) updateData.latitude = Number(req.body.latitude);
+    if (req.body.longitude != null) updateData.longitude = Number(req.body.longitude);
+    if (req.body.materialsHandled != null) updateData.materialsHandled = String(req.body.materialsHandled).trim();
+    if (req.body.pricePerKg != null) updateData.pricePerKg = Number(req.body.pricePerKg);
+
+    if (existingUser) {
+      // Existing users cannot overwrite role, authorized, or account status from client POST
+      updateData.role = existingUser.role;
+      updateData.authorized = existingUser.authorized;
+      updateData.status = existingUser.status || 'ACTIVE';
+    } else {
+      updateData.role = requestedRole === 'RECYCLER' ? 'RECYCLER' : 'COLLECTOR';
+      updateData.authorized = false;
+      updateData.status = 'ACTIVE';
     }
 
     const user = await User.findOneAndUpdate(
@@ -506,21 +699,14 @@ app.post('/api/users', requireAuth, async (req, res) => {
 app.delete('/api/users/:id', requireAuth, async (req, res) => {
   try {
     const targetId = req.params.id;
-    if (targetId !== req.user.uid) {
+    if (targetId === 'admin_id') {
+      return res.status(403).json({ error: 'Forbidden: Administrator account cannot be deleted.' });
+    }
+    if (targetId !== req.user.uid && !req.user.isAdmin) {
       return res.status(403).json({ error: 'Forbidden: You may only delete your own account.' });
     }
 
-    // 1. Delete user profile
-    await User.findOneAndDelete({ userId: targetId });
-
-    // 2. Remove open lots created by this user
-    await Lot.deleteMany({ collectorId: targetId, status: 'OPEN' });
-
-    // 3. Cancel pending pickup requests
-    await Request.updateMany(
-      { collectorId: targetId, status: 'PENDING' },
-      { status: 'REJECTED', updatedAt: Date.now() }
-    );
+    await deleteUserCascade(targetId);
 
     res.json({ success: true, message: 'Account and associated data successfully deleted.' });
   } catch (error) {
@@ -925,12 +1111,8 @@ app.post('/api/upgrade-requests', requireAuth, async (req, res) => {
   }
 });
 
-app.put('/api/upgrade-requests/:id/status', requireAuth, async (req, res) => {
+app.put('/api/upgrade-requests/:id/status', requireAuth, requireAdmin, async (req, res) => {
   try {
-    if (!req.user.isAdmin) {
-      return res.status(403).json({ error: 'Forbidden: Admin access required.' });
-    }
-
     const nextStatus = String(req.body.status || '').trim().toUpperCase();
     if (!['PENDING', 'APPROVED', 'REJECTED'].includes(nextStatus)) {
       return res.status(400).json({ error: 'Invalid status. Must be PENDING, APPROVED, or REJECTED.' });
@@ -963,7 +1145,8 @@ app.put('/api/upgrade-requests/:id/status', requireAuth, async (req, res) => {
             longitude: 78.9629,
             materialsHandled: 'PCB, Battery, Mobile, Cables',
             pricePerKg: 500,
-            authorized: true
+            authorized: true,
+            status: 'ACTIVE'
           },
           $setOnInsert: {
             userId: existing.userId,
@@ -978,6 +1161,126 @@ app.put('/api/upgrade-requests/:id/status', requireAuth, async (req, res) => {
     res.json(existing);
   } catch (error) {
     res.status(400).json({ error: error.message });
+  }
+});
+
+// --- Admin User Directory & Account Management API ---
+app.get('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const filter = {};
+    if (req.query.role) {
+      const role = String(req.query.role).trim().toUpperCase();
+      if (['COLLECTOR', 'RECYCLER'].includes(role)) {
+        filter.role = role;
+      }
+    }
+    if (req.query.status) {
+      const status = String(req.query.status).trim().toUpperCase();
+      if (['ACTIVE', 'SUSPENDED'].includes(status)) {
+        filter.status = status;
+      }
+    }
+    if (req.query.q && String(req.query.q).trim()) {
+      const regex = new RegExp(escapeRegex(String(req.query.q).trim()), 'i');
+      filter.$or = [
+        { name: regex },
+        { email: regex },
+        { phone: regex },
+        { userId: regex }
+      ];
+    }
+
+    const users = await User.find(filter).sort({ createdAt: -1 }).select('-__v');
+    res.json(users);
+  } catch (error) {
+    res.status(500).json({ error: 'Unable to retrieve users.' });
+  }
+});
+
+app.put('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const targetId = String(req.params.id || '').trim();
+    if (!targetId || targetId === 'admin_id') {
+      return res.status(403).json({ error: 'Forbidden: Cannot modify reserved administrator account.' });
+    }
+
+    const existing = await User.findOne({ userId: targetId });
+    if (!existing) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const updates = {};
+    if (req.body.name != null) {
+      const name = String(req.body.name).trim();
+      if (!name) return res.status(400).json({ error: 'User name cannot be empty.' });
+      updates.name = name;
+    }
+    if (req.body.phone != null) {
+      updates.phone = String(req.body.phone).trim();
+    }
+    if (req.body.role != null) {
+      const nextRole = String(req.body.role).trim().toUpperCase();
+      if (nextRole === 'ADMIN') {
+        return res.status(403).json({ error: 'Forbidden: Cannot assign ADMIN role via user directory.' });
+      }
+      if (!['COLLECTOR', 'RECYCLER'].includes(nextRole)) {
+        return res.status(400).json({ error: 'Invalid role. Must be COLLECTOR or RECYCLER.' });
+      }
+      updates.role = nextRole;
+      if (nextRole === 'COLLECTOR') {
+        updates.authorized = false;
+      } else if (req.body.authorized == null) {
+        updates.authorized = existing.authorized || true;
+      }
+    }
+    if (req.body.status != null) {
+      const nextStatus = String(req.body.status).trim().toUpperCase();
+      if (!['ACTIVE', 'SUSPENDED'].includes(nextStatus)) {
+        return res.status(400).json({ error: 'Invalid status. Must be ACTIVE or SUSPENDED.' });
+      }
+      updates.status = nextStatus;
+    }
+    if (req.body.authorized != null) {
+      updates.authorized = Boolean(req.body.authorized);
+    }
+    if (req.body.location != null) {
+      updates.location = String(req.body.location).trim();
+    }
+    if (req.body.materialsHandled != null) {
+      updates.materialsHandled = String(req.body.materialsHandled).trim();
+    }
+    if (req.body.pricePerKg != null && !Number.isNaN(Number(req.body.pricePerKg))) {
+      updates.pricePerKg = Number(req.body.pricePerKg);
+    }
+
+    const updated = await User.findOneAndUpdate(
+      { userId: targetId },
+      { $set: updates },
+      { new: true, runValidators: true }
+    ).select('-__v');
+
+    res.json(updated);
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const targetId = String(req.params.id || '').trim();
+    if (!targetId || targetId === 'admin_id') {
+      return res.status(403).json({ error: 'Forbidden: Administrator account cannot be deleted.' });
+    }
+
+    const existing = await User.findOne({ userId: targetId });
+    if (!existing) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    await deleteUserCascade(targetId);
+    res.json({ success: true, message: 'User account and pending records deleted by administrator.' });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete user account.' });
   }
 });
 

@@ -13,10 +13,38 @@ import retrofit2.http.Query
 data class BackendUser(
     val userId: String,
     val name: String,
-    val email: String,
-    val phone: String,
+    val email: String = "",
+    val phone: String = "",
     val role: String,
-    val authProvider: String? = null
+    val authProvider: String? = null,
+    val status: String? = null,
+    val location: String? = null,
+    val materialsHandled: String? = null,
+    val pricePerKg: Double? = null,
+    val authorized: Boolean? = null,
+    val createdAt: String? = null
+)
+
+data class AdminLoginRequest(
+    val identifier: String,
+    val password: String
+)
+
+data class AdminLoginResponse(
+    val token: String,
+    val expiresAt: Long,
+    val user: BackendUser
+)
+
+data class AdminUserUpdateRequest(
+    val name: String? = null,
+    val phone: String? = null,
+    val role: String? = null,
+    val status: String? = null,
+    val authorized: Boolean? = null,
+    val location: String? = null,
+    val materialsHandled: String? = null,
+    val pricePerKg: Double? = null
 )
 
 data class BackendLot(
@@ -174,4 +202,23 @@ interface WarbageApiService {
         @Path("id") requestId: String,
         @Body status: StatusUpdate
     ): BackendUpgradeRequest
+
+    @POST("/api/admin/login")
+    suspend fun adminLogin(@Body request: AdminLoginRequest): AdminLoginResponse
+
+    @GET("/api/admin/users")
+    suspend fun adminGetUsers(
+        @Query("role") role: String? = null,
+        @Query("status") status: String? = null,
+        @Query("q") query: String? = null
+    ): List<BackendUser>
+
+    @PUT("/api/admin/users/{userId}")
+    suspend fun adminUpdateUser(
+        @Path("userId") userId: String,
+        @Body update: AdminUserUpdateRequest
+    ): BackendUser
+
+    @DELETE("/api/admin/users/{userId}")
+    suspend fun adminDeleteUser(@Path("userId") userId: String): DeleteResponse
 }

@@ -1,5 +1,6 @@
 package com.warbage.recycling.network
 
+import android.content.Context
 import com.warbage.recycling.BuildConfig
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.auth.FirebaseAuth
@@ -15,7 +16,9 @@ import java.util.concurrent.TimeUnit
 object RetrofitClient {
     private const val BASE_URL = "https://warbage.vercel.app/"
     private const val APP_KEY = "warbage-android-v1"
-    const val ADMIN_TOKEN = "admin:warbage-admin-2026"
+    private const val ADMIN_PREFS = "warbage_admin_session"
+    private const val KEY_ADMIN_TOKEN = "admin_token"
+    private const val KEY_ADMIN_EXPIRES_AT = "admin_expires_at"
 
     /**
      * Stored demo user identifier if user is in demo mode (no Firebase session).
@@ -24,10 +27,58 @@ object RetrofitClient {
     var demoUserId: String? = null
 
     /**
-     * Stored admin token when logged in as administrator.
+     * Server-issued HMAC admin session token (never hardcoded in APK).
      */
     @Volatile
     var adminToken: String? = null
+
+    @Volatile
+    var adminTokenExpiresAt: Long = 0L
+
+    fun hasValidAdminToken(): Boolean {
+        val token = adminToken ?: return false
+        if (token.isBlank()) return false
+        val exp = adminTokenExpiresAt
+        return exp == 0L || exp > System.currentTimeMillis()
+    }
+
+    fun saveAdminSession(context: Context?, token: String, expiresAt: Long) {
+        adminToken = token
+        adminTokenExpiresAt = expiresAt
+        demoUserId = null
+        context?.applicationContext
+            ?.getSharedPreferences(ADMIN_PREFS, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putString(KEY_ADMIN_TOKEN, token)
+            ?.putLong(KEY_ADMIN_EXPIRES_AT, expiresAt)
+            ?.apply()
+    }
+
+    fun restoreAdminSession(context: Context?): Boolean {
+        if (hasValidAdminToken()) return true
+        val prefs = context?.applicationContext?.getSharedPreferences(ADMIN_PREFS, Context.MODE_PRIVATE)
+            ?: return false
+        val token = prefs.getString(KEY_ADMIN_TOKEN, null)
+        val expiresAt = prefs.getLong(KEY_ADMIN_EXPIRES_AT, 0L)
+        if (!token.isNullOrBlank() && (expiresAt == 0L || expiresAt > System.currentTimeMillis())) {
+            adminToken = token
+            adminTokenExpiresAt = expiresAt
+            demoUserId = null
+            return true
+        }
+        clearAdminSession(context)
+        return false
+    }
+
+    fun clearAdminSession(context: Context? = null) {
+        adminToken = null
+        adminTokenExpiresAt = 0L
+        context?.applicationContext
+            ?.getSharedPreferences(ADMIN_PREFS, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.clear()
+            ?.apply()
+    }
 
     private val authInterceptor = Interceptor { chain ->
         val original = chain.request()
@@ -35,7 +86,7 @@ object RetrofitClient {
             .header("X-App-Key", APP_KEY)
             .header("Accept", "application/json")
 
-        val activeAdminToken = adminToken
+        val activeAdminToken = if (hasValidAdminToken()) adminToken else null
         if (!activeAdminToken.isNullOrBlank()) {
             requestBuilder.header("Authorization", "Bearer $activeAdminToken")
         } else {

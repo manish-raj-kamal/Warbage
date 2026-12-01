@@ -1,6 +1,7 @@
 package com.warbage.recycling.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -22,10 +23,13 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.warbage.recycling.R
 import com.warbage.recycling.ui.glass.GlassButton
 import com.warbage.recycling.ui.glass.GlassCard
 import com.warbage.recycling.ui.glass.GlassIconButton
@@ -65,11 +69,14 @@ fun HomeScreen(
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.AllInclusive,
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_warbage_logo),
                                 contentDescription = "WARBAGE Logo",
-                                tint = EmeraldBright,
-                                modifier = Modifier.size(24.dp)
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))

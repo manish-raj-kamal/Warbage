@@ -32,7 +32,7 @@ import kotlinx.coroutines.sync.withLock
         UserEntity::class,
         UpgradeRequestEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class WarbageDatabase : RoomDatabase() {

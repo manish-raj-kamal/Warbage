@@ -6,6 +6,8 @@ const userSchema = new mongoose.Schema({
   email: { type: String, trim: true, lowercase: true },
   phone: { type: String, trim: true },
   role: { type: String, enum: ['COLLECTOR', 'RECYCLER'], required: true, index: true },
+  status: { type: String, enum: ['ACTIVE', 'SUSPENDED'], default: 'ACTIVE', index: true },
+  authProvider: { type: String, trim: true, default: 'email' },
 
   // Recycler specific fields
   location: { type: String, trim: true },

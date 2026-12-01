@@ -91,6 +91,9 @@ fun LoginScreen(
         authManager.currentDbUser.collect { user ->
             if (user != null && !hasNavigated) {
                 authManager.restoreNetworkSession(user)
+                if (user.role.equals("admin", ignoreCase = true) && !authManager.hasValidAdminSession(user)) {
+                    return@collect
+                }
                 if (user.role.lowercase() == "recycler") {
                     var recycler = database.recyclerDao().getRecyclerByNameOnce(user.displayName)
                     if (recycler == null) {
@@ -121,20 +124,16 @@ fun LoginScreen(
             errorMessage = null
             scope.launch {
                 val trimmedEmail = email.trim().lowercase()
-                if (trimmedEmail == "admin") {
-                    if (password == "admin123") {
-                        val result = authManager.signInAsAdmin()
-                        isLoading = false
-                        result.onSuccess {
-                            if (!hasNavigated) {
-                                hasNavigated = true
-                                onLoginSuccess(it)
-                            }
+                if (trimmedEmail == "admin" || trimmedEmail == "admin@warbage.eco") {
+                    val result = authManager.loginAsAdmin(trimmedEmail, password)
+                    isLoading = false
+                    result.onSuccess {
+                        if (!hasNavigated) {
+                            hasNavigated = true
+                            onLoginSuccess(it)
                         }
-                            .onFailure { errorMessage = it.localizedMessage ?: "Admin sign in failed." }
-                    } else {
-                        isLoading = false
-                        errorMessage = "Invalid credentials."
+                    }.onFailure {
+                        errorMessage = it.localizedMessage ?: "Invalid administrator credentials."
                     }
                 } else if (trimmedEmail.contains("demo.collector")) {
                     val result = authManager.signInAsDemoUser("collector")

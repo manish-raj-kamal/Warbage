@@ -36,7 +36,8 @@ class WarbageApplication : Application() {
         userRepository = UserRepository(database.userDao())
         authManager = AuthManager(
             userRepository = userRepository,
-            upgradeRequestDao = database.upgradeRequestDao()
+            upgradeRequestDao = database.upgradeRequestDao(),
+            context = applicationContext
         )
 
         // Restore network session token (admin/demo) if a session is cached

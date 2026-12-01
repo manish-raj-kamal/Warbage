@@ -21,8 +21,10 @@ import com.google.firebase.auth.UserProfileChangeRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+import com.warbage.recycling.network.AdminLoginRequest
 import com.warbage.recycling.network.RetrofitClient
 import com.warbage.recycling.network.BackendUser
+import retrofit2.HttpException
 
 class EmailNotVerifiedException(
     val email: String,
@@ -32,8 +34,29 @@ class EmailNotVerifiedException(
 class AuthManager(
     private val userRepository: UserRepository,
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
-    private val upgradeRequestDao: UpgradeRequestDao? = null
+    private val upgradeRequestDao: UpgradeRequestDao? = null,
+    private val context: Context? = null
 ) {
+    private fun sanitizeNonAdminRole(role: String?): String {
+        return if (role.equals("recycler", ignoreCase = true)) "recycler" else "collector"
+    }
+
+    private fun checkSuspensionError(err: Throwable) {
+        if (err is HttpException && err.code() == 403) {
+            val detail = RetrofitClient.describeError(err)
+            if (detail.contains("suspended", ignoreCase = true)) {
+                throw Exception("Your account has been suspended by an administrator.")
+            }
+        }
+    }
+
+    fun hasValidAdminSession(user: UserEntity?): Boolean {
+        return user != null &&
+            user.uid == "admin_id" &&
+            user.role.equals("admin", ignoreCase = true) &&
+            user.authProvider == "admin" &&
+            RetrofitClient.hasValidAdminToken()
+    }
     val currentDbUser: Flow<UserEntity?> = userRepository.getLastActiveUser()
 
     val currentFirebaseUser: FirebaseUser?
@@ -79,19 +102,33 @@ class AuthManager(
             }
 
             // Check if user already exists locally, in MongoDB, or has an approved upgrade request
-            RetrofitClient.adminToken = null
+            RetrofitClient.clearAdminSession(context)
             RetrofitClient.demoUserId = null
             val existing = userRepository.getUserSync(firebaseUser.uid) ?: existingByEmail
             var remoteUser: BackendUser? = null
             try {
                 remoteUser = RetrofitClient.api.getUser(firebaseUser.uid).firstOrNull()
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                try {
+                    checkSuspensionError(e)
+                } catch (suspendedEx: Exception) {
+                    try { auth.signOut() } catch (_: Exception) {}
+                    userRepository.clearUser()
+                    throw suspendedEx
+                }
+            }
+            if (remoteUser?.status.equals("SUSPENDED", ignoreCase = true)) {
+                try { auth.signOut() } catch (_: Exception) {}
+                userRepository.clearUser()
+                throw Exception("Your account has been suspended by an administrator.")
+            }
             val approvedUpgrade = resolveApprovedUpgrade(firebaseUser.uid)
 
             val role = when {
-                approvedUpgrade != null -> "recycler"
                 remoteUser?.role?.equals("RECYCLER", ignoreCase = true) == true -> "recycler"
-                else -> existing?.role ?: "collector"
+                remoteUser?.role?.equals("COLLECTOR", ignoreCase = true) == true -> "collector"
+                approvedUpgrade != null -> "recycler"
+                else -> sanitizeNonAdminRole(existing?.role)
             }
             val resolvedDisplayName = approvedUpgrade?.recyclerName?.takeIf { it.isNotBlank() }
                 ?: remoteUser?.name?.takeIf { it.isNotBlank() && role == "recycler" }
@@ -166,11 +203,12 @@ class AuthManager(
             firebaseUser.sendEmailVerification().await()
 
             // Do not save to local DB or backend yet; user is unverified
+            val safeRole = sanitizeNonAdminRole(role)
             val pendingUser = UserEntity(
                 uid = firebaseUser.uid,
                 email = firebaseUser.email ?: trimmedEmail,
                 displayName = displayName,
-                role = role,
+                role = safeRole,
                 phoneNumber = "",
                 photoUrl = "",
                 authProvider = "email"
@@ -194,11 +232,12 @@ class AuthManager(
                 return Result.failure(Exception("Your email has not been verified yet. Please click the verification link in your email and tap this button again."))
             }
 
+            val safeRole = sanitizeNonAdminRole(role)
             val userEntity = UserEntity(
                 uid = fbUser.uid,
                 email = fbUser.email ?: "",
                 displayName = if (displayName.isNotBlank()) displayName else (fbUser.displayName ?: fbUser.email?.substringBefore("@") ?: "User"),
-                role = role,
+                role = safeRole,
                 phoneNumber = fbUser.phoneNumber ?: "",
                 photoUrl = fbUser.photoUrl?.toString() ?: "",
                 authProvider = "email"
@@ -213,7 +252,7 @@ class AuthManager(
                     name = userEntity.displayName,
                     email = userEntity.email,
                     phone = userEntity.phoneNumber,
-                    role = role.uppercase(),
+                    role = safeRole.uppercase(),
                     authProvider = "email"
                 )
                 RetrofitClient.api.createUser(backendUser)
@@ -314,19 +353,33 @@ class AuthManager(
                 val authResult = auth.signInWithCredential(firebaseCredential).await()
                 val firebaseUser = authResult.user ?: throw Exception("Google authentication failed.")
 
-                RetrofitClient.adminToken = null
+                RetrofitClient.clearAdminSession(context)
                 RetrofitClient.demoUserId = null
                 val existing = userRepository.getUserSync(firebaseUser.uid)
                 var remoteUser: BackendUser? = null
                 try {
                     remoteUser = RetrofitClient.api.getUser(firebaseUser.uid).firstOrNull()
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    try {
+                        checkSuspensionError(e)
+                    } catch (suspendedEx: Exception) {
+                        try { auth.signOut() } catch (_: Exception) {}
+                        userRepository.clearUser()
+                        throw suspendedEx
+                    }
+                }
+                if (remoteUser?.status.equals("SUSPENDED", ignoreCase = true)) {
+                    try { auth.signOut() } catch (_: Exception) {}
+                    userRepository.clearUser()
+                    throw Exception("Your account has been suspended by an administrator.")
+                }
                 val approvedUpgrade = resolveApprovedUpgrade(firebaseUser.uid)
 
                 val finalRole = when {
-                    approvedUpgrade != null -> "recycler"
                     remoteUser?.role?.equals("RECYCLER", ignoreCase = true) == true -> "recycler"
-                    else -> existing?.role ?: role
+                    remoteUser?.role?.equals("COLLECTOR", ignoreCase = true) == true -> "collector"
+                    approvedUpgrade != null -> "recycler"
+                    else -> sanitizeNonAdminRole(existing?.role ?: role)
                 }
                 val resolvedDisplayName = approvedUpgrade?.recyclerName?.takeIf { it.isNotBlank() }
                     ?: remoteUser?.name?.takeIf { it.isNotBlank() && finalRole == "recycler" }
@@ -424,44 +477,72 @@ class AuthManager(
 
     /**
      * Restore network auth tokens (admin/demo) from a cached Room user session.
+     * Any stale or forged admin entry without a valid server-issued session token is purged.
      */
-    fun restoreNetworkSession(user: UserEntity?) {
-        when (user?.authProvider) {
-            "admin" -> {
-                RetrofitClient.demoUserId = null
-                RetrofitClient.adminToken = RetrofitClient.ADMIN_TOKEN
+    suspend fun restoreNetworkSession(user: UserEntity?) {
+        val claimsAdmin = user != null && (
+            user.uid == "admin_id" ||
+                user.authProvider == "admin" ||
+                user.role.equals("admin", ignoreCase = true)
+            )
+        if (claimsAdmin) {
+            RetrofitClient.demoUserId = null
+            val validToken = user?.uid == "admin_id" &&
+                user.authProvider == "admin" &&
+                user.role.equals("admin", ignoreCase = true) &&
+                RetrofitClient.restoreAdminSession(context)
+            if (!validToken) {
+                RetrofitClient.clearAdminSession(context)
+                userRepository.clearUser()
             }
-            "demo" -> {
-                RetrofitClient.adminToken = null
-                RetrofitClient.demoUserId = user.uid
-            }
-            else -> {
-                RetrofitClient.adminToken = null
-                RetrofitClient.demoUserId = null
-            }
+            return
+        }
+
+        RetrofitClient.clearAdminSession(context)
+        if (user?.authProvider == "demo" && (user.uid == "demo_collector_id" || user.uid == "demo_recycler_id")) {
+            RetrofitClient.demoUserId = user.uid
+        } else {
+            RetrofitClient.demoUserId = null
         }
     }
 
     /**
-     * Sign in as local administrator to review upgrade requests.
+     * Authenticate administrator directly against the backend server and store the signed session token.
      */
-    suspend fun signInAsAdmin(): Result<UserEntity> {
+    suspend fun loginAsAdmin(identifier: String, password: String): Result<UserEntity> {
         return try {
+            RetrofitClient.clearAdminSession(context)
+            RetrofitClient.demoUserId = null
             try {
                 auth.signOut()
             } catch (_: Exception) {}
+
+            val response = RetrofitClient.api.adminLogin(
+                AdminLoginRequest(
+                    identifier = identifier.trim(),
+                    password = password
+                )
+            )
+
+            if (response.token.isBlank()) {
+                throw Exception("Server did not return a valid admin session token.")
+            }
+
+            RetrofitClient.saveAdminSession(context, response.token, response.expiresAt)
+
             val adminUser = UserEntity(
                 uid = "admin_id",
-                email = "admin@warbage.eco",
-                displayName = "Administrator",
+                email = response.user.email.ifBlank { "admin@warbage.eco" },
+                displayName = response.user.name.ifBlank { "Administrator" },
                 role = "admin",
-                authProvider = "admin"
+                authProvider = "admin",
+                status = "active"
             )
-            restoreNetworkSession(adminUser)
             userRepository.saveUser(adminUser)
             Result.success(adminUser)
         } catch (e: Exception) {
-            Result.failure(e)
+            RetrofitClient.clearAdminSession(context)
+            Result.failure(Exception(RetrofitClient.describeError(e), e))
         }
     }
 
@@ -482,7 +563,7 @@ class AuthManager(
                 role = if (isRecycler) "recycler" else "collector",
                 authProvider = "demo"
             )
-            RetrofitClient.adminToken = null
+            RetrofitClient.clearAdminSession(context)
             RetrofitClient.demoUserId = demoId
             userRepository.saveUser(userEntity)
             
@@ -612,10 +693,12 @@ class AuthManager(
     ): Result<UserEntity> {
         return try {
             val existing = userRepository.getUserSync(uid) ?: throw Exception("User not found.")
+            // Never permit local role escalation via profile edits
+            val preservedRole = sanitizeNonAdminRole(existing.role)
             val updated = existing.copy(
                 displayName = displayName,
                 phoneNumber = phoneNumber,
-                role = role
+                role = preservedRole
             )
 
             currentFirebaseUser?.let { fbUser ->
@@ -652,7 +735,7 @@ class AuthManager(
      * Sign out user from Firebase and clear active session.
      */
     suspend fun logout() {
-        RetrofitClient.adminToken = null
+        RetrofitClient.clearAdminSession(context)
         RetrofitClient.demoUserId = null
         try {
             auth.signOut()

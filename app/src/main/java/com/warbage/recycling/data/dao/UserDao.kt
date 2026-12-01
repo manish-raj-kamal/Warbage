@@ -33,6 +33,12 @@ interface UserDao {
     @Delete
     suspend fun deleteUser(user: UserEntity)
 
+    @Query("DELETE FROM users WHERE uid = :uid")
+    suspend fun deleteUserByUid(uid: String)
+
+    @Query("UPDATE users SET status = :status WHERE uid = :uid")
+    suspend fun updateUserStatus(uid: String, status: String)
+
     @Query("DELETE FROM users")
     suspend fun clearUsers()
 }

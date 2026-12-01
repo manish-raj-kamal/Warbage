@@ -20,6 +20,8 @@ class UserRepository(private val userDao: UserDao) {
 
     suspend fun updateUser(user: UserEntity) = userDao.updateUser(user)
 
+    suspend fun deleteUserByUid(uid: String) = userDao.deleteUserByUid(uid)
+
     suspend fun clearUser() = userDao.clearUsers()
 }
 

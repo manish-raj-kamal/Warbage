@@ -36,18 +36,29 @@ class SyncWorker(
             val database = WarbageDatabase.getDatabase(applicationContext)
 
             val activeUser = UserRepository(database.userDao()).getLastActiveUserSync()
-            when (activeUser?.authProvider) {
-                "admin" -> {
-                    RetrofitClient.demoUserId = null
-                    RetrofitClient.adminToken = RetrofitClient.ADMIN_TOKEN
+            val claimsAdmin = activeUser != null && (
+                activeUser.authProvider == "admin" ||
+                    activeUser.role.equals("admin", ignoreCase = true) ||
+                    activeUser.uid == "admin_id"
+                )
+            if (claimsAdmin) {
+                RetrofitClient.demoUserId = null
+                val valid = activeUser?.uid == "admin_id" &&
+                    activeUser.authProvider == "admin" &&
+                    activeUser.role.equals("admin", ignoreCase = true) &&
+                    RetrofitClient.restoreAdminSession(applicationContext)
+                if (!valid) {
+                    RetrofitClient.clearAdminSession(applicationContext)
                 }
-                "demo" -> {
-                    RetrofitClient.adminToken = null
-                    RetrofitClient.demoUserId = activeUser.uid
-                }
-                else -> {
-                    RetrofitClient.adminToken = null
-                    RetrofitClient.demoUserId = null
+            } else {
+                RetrofitClient.clearAdminSession(applicationContext)
+                RetrofitClient.demoUserId = if (
+                    activeUser?.authProvider == "demo" &&
+                    (activeUser.uid == "demo_collector_id" || activeUser.uid == "demo_recycler_id")
+                ) {
+                    activeUser.uid
+                } else {
+                    null
                 }
             }
 
@@ -56,8 +67,7 @@ class SyncWorker(
             } catch (_: Exception) {
                 false
             }
-            val isAdmin = activeUser?.role.equals("admin", ignoreCase = true) ||
-                activeUser?.authProvider == "admin"
+            val isAdmin = claimsAdmin && RetrofitClient.hasValidAdminToken()
 
             // 1. Sync Public Catalog & Prices with Backend
             val materialRepo = MaterialRepository(database.materialDao())
@@ -70,8 +80,8 @@ class SyncWorker(
                 Log.w(TAG, "Price board sync notice: ${e.message}")
             }
 
-            if (!isAuthenticated) {
-                Log.d(TAG, "SyncWorker completed public sync (no active user session)")
+            if (!isAuthenticated || (claimsAdmin && !isAdmin)) {
+                Log.d(TAG, "SyncWorker completed public sync (no active authorized user session)")
                 return Result.success()
             }
 

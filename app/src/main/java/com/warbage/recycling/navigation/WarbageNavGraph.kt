@@ -1,6 +1,11 @@
 package com.warbage.recycling.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -8,6 +13,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import com.warbage.recycling.auth.AuthManager
 import com.warbage.recycling.data.WarbageDatabase
+import com.warbage.recycling.data.repository.UserRepository
 import com.warbage.recycling.ui.screens.*
 
 sealed class Screen(val route: String) {
@@ -255,15 +261,32 @@ fun WarbageNavGraph(
         }
 
         composable(Screen.AdminPanel.route) {
-            AdminPanelScreen(
-                database = database,
-                authManager = authManager,
-                onLogout = {
+            var verifiedAdmin by remember { mutableStateOf(false) }
+
+            LaunchedEffect(Unit) {
+                val dbUser = UserRepository(database.userDao()).getLastActiveUserSync()
+                authManager.restoreNetworkSession(dbUser)
+                if (authManager.hasValidAdminSession(dbUser)) {
+                    verifiedAdmin = true
+                } else {
+                    authManager.logout()
                     navController.navigate(Screen.Login.route) {
                         popUpTo(0) { inclusive = true }
                     }
                 }
-            )
+            }
+
+            if (verifiedAdmin) {
+                AdminPanelScreen(
+                    database = database,
+                    authManager = authManager,
+                    onLogout = {
+                        navController.navigate(Screen.Login.route) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                )
+            }
         }
 
         composable(
